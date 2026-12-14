@@ -8,6 +8,8 @@ info:
     All `/api/*` routes require an API key (`Authorization: Bearer <key>`), except SSE which
     may also pass `?token=<key>`. Roles: viewer (GET/HEAD except audit), operator (viewer +
     create run, cancel, approve/reject), admin (everything including audit).
+    Every documented `GET` operation under `/api/*` also accepts `HEAD` with the same
+    authentication and role rules (status and headers only, no response body).
     Errors use `{ "error": { "code", "message", "details"? } }`.
 servers:
   - url: http://127.0.0.1:8787
@@ -60,7 +62,12 @@ paths:
           content:
             application/json:
               schema:
-                $ref: '#/components/schemas/ErrorBody'
+                type: object
+                required: [status]
+                properties:
+                  status:
+                    type: string
+                    const: not_ready
   /metrics:
     get:
       tags: [Health]
@@ -198,7 +205,7 @@ paths:
         - $ref: '#/components/parameters/RunId'
       responses:
         '200':
-          description: Run with tasks, approvals and attempts
+          description: Run with tasks, all approvals for the run, and attempts
           content:
             application/json:
               schema:
@@ -363,9 +370,17 @@ paths:
           in: query
           schema:
             type: string
+        - name: limit
+          in: query
+          description: Maximum number of approvals to return (1-1000, default 100; values above 1000 are clamped to 1000).
+          schema:
+            type: integer
+            minimum: 1
+            default: 100
+            maximum: 1000
       responses:
         '200':
-          description: Approvals
+          description: Approvals (newest first)
           content:
             application/json:
               schema:
@@ -442,21 +457,36 @@ paths:
     get:
       tags: [Audit]
       summary: List audit events (admin only, newest first)
+      description: |
+        Returns audit events newest first. `total` is the exact count of all audit rows
+        (`COUNT(*)`), independent of `limit`/`offset`/`beforeId`. For stable newest-first
+        pagination while new events are appended, pass `beforeId=<last seen smallest id>`
+        instead of `offset`; events with `id < beforeId` are returned.
       parameters:
         - name: limit
           in: query
+          description: Maximum number of events to return (1-1000, default 100; values above 1000 are clamped to 1000).
           schema:
             type: integer
             minimum: 1
+            default: 100
+            maximum: 1000
         - name: offset
           in: query
+          description: Offset pagination (prefer beforeId for stable newest-first paging).
           schema:
             type: integer
             minimum: 0
             default: 0
+        - name: beforeId
+          in: query
+          description: Cursor pagination; return events with id < beforeId.
+          schema:
+            type: integer
+            minimum: 1
       responses:
         '200':
-          description: Audit events and total count
+          description: Audit events (newest first) and the exact total count of audit events
           content:
             application/json:
               schema:
@@ -469,6 +499,7 @@ paths:
                       $ref: '#/components/schemas/AuditEvent'
                   total:
                     type: integer
+                    description: Exact total number of audit events in the store.
         '401':
           $ref: '#/components/responses/Unauthorized'
         '403':

@@ -645,10 +645,27 @@ export class Store {
     return row ? this.mapAttempt(row) : undefined;
   }
 
+  /**
+   * Next monotonic attempt row number for a task: MAX(attempt_no) + 1.
+   * This is independent from task.attempt (which counts consumed retry budget),
+   * so rejected/cancelled attempts from graceful shutdown never cause UNIQUE
+   * collisions on (task_id, attempt_no).
+   */
+  getMaxAttemptNoForTask(taskId: string): number {
+    const row = this.db
+      .prepare('SELECT COALESCE(MAX(attempt_no), 0) AS max_no FROM attempts WHERE task_id = ?')
+      .get(taskId) as { max_no: number } | undefined;
+    return Number(row?.max_no ?? 0);
+  }
+
   getRunAttemptTotals(runId: string): { count: number; costUsd: number } {
+    // Attempts cancelled by graceful stop requeue do not consume attempt
+    // budget (consistent with task.attempt being restored on stop).
     const row = this.db
       .prepare(
-        'SELECT COUNT(*) AS count, COALESCE(SUM(cost_usd), 0) AS cost FROM attempts WHERE run_id = ?',
+        `SELECT COUNT(CASE WHEN status != 'cancelled' THEN 1 END) AS count,
+                COALESCE(SUM(cost_usd), 0) AS cost
+           FROM attempts WHERE run_id = ?`,
       )
       .get(runId) as { count: number; cost: number } | undefined;
     return { count: Number(row?.count ?? 0), costUsd: Number(row?.cost ?? 0) };
@@ -724,7 +741,7 @@ export class Store {
   listApprovals(
     filter: { status?: ApprovalStatus; runId?: string; limit?: number } = {},
   ): Approval[] {
-    const limit = clampLimit(filter.limit, 100, 500);
+    const limit = clampLimit(filter.limit, 100, 1000);
     const clauses: string[] = [];
     const params: SqlValue[] = [];
     if (filter.status !== undefined) {
@@ -741,6 +758,37 @@ export class Store {
       .prepare(`SELECT * FROM approvals ${where} ORDER BY requested_at DESC, rowid DESC LIMIT ?`)
       .all(...params) as Record<string, unknown>[];
     return rows.map((row) => this.mapApproval(row));
+  }
+
+  /** Unbounded list of all approvals for one run, newest first. */
+  listApprovalsForRun(runId: string): Approval[] {
+    const rows = this.db
+      .prepare('SELECT * FROM approvals WHERE run_id = ? ORDER BY requested_at DESC, rowid DESC')
+      .all(runId) as Record<string, unknown>[];
+    return rows.map((row) => this.mapApproval(row));
+  }
+
+  /**
+   * Cancel every pending approval for a run in one statement (no page limit).
+   * Returns the number of approvals updated.
+   */
+  cancelPendingApprovalsForRun(
+    runId: string,
+    opts: { at?: string; by?: string; note?: string } = {},
+  ): number {
+    return this.transaction(() => {
+      const at = opts.at ?? new Date().toISOString();
+      const by = opts.by ?? 'system';
+      const note = opts.note ?? null;
+      const result = this.db
+        .prepare(
+          `UPDATE approvals
+              SET status = 'cancelled', decided_at = ?, decided_by = ?, note = ?
+            WHERE run_id = ? AND status = 'pending'`,
+        )
+        .run(at, by, note, runId);
+      return Number(result.changes);
+    });
   }
 
   insertApproval(approval: Approval): Approval {
@@ -885,12 +933,20 @@ export class Store {
     });
   }
 
-  listAudit(opts: { limit?: number; offset?: number } = {}): AuditEvent[] {
+  listAudit(opts: { limit?: number; offset?: number; beforeId?: number } = {}): AuditEvent[] {
     const limit = clampLimit(opts.limit, 100, 1000);
     const offset = clampOffset(opts.offset);
-    const rows = this.db
-      .prepare('SELECT * FROM audit ORDER BY id DESC LIMIT ? OFFSET ?')
-      .all(limit, offset) as Record<string, unknown>[];
+    let rows: Record<string, unknown>[];
+    if (opts.beforeId !== undefined && Number.isFinite(opts.beforeId)) {
+      const beforeId = Math.floor(opts.beforeId);
+      rows = this.db
+        .prepare('SELECT * FROM audit WHERE id < ? ORDER BY id DESC LIMIT ? OFFSET ?')
+        .all(beforeId, limit, offset) as Record<string, unknown>[];
+    } else {
+      rows = this.db
+        .prepare('SELECT * FROM audit ORDER BY id DESC LIMIT ? OFFSET ?')
+        .all(limit, offset) as Record<string, unknown>[];
+    }
     return rows.map((row) => this.mapAudit(row));
   }
 

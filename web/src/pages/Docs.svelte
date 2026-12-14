@@ -28,7 +28,12 @@
     { name: 'AEO_HEARTBEAT_MS', defaultValue: 'lease / 3', description: 'How often a running attempt extends its lease.' },
     { name: 'AEO_POLL_MS', defaultValue: '100', description: 'Scheduler polling interval.' },
     { name: 'AEO_MAX_CONCURRENCY', defaultValue: '8', description: 'Global cap on task attempts running across all runs.' },
-    { name: 'AEO_ALLOWED_BINARIES', defaultValue: 'node,npm,npx,git,python,python3', description: 'Comma-separated executable allowlist for the shell adapter.' },
+    {
+      name: 'AEO_ALLOWED_BINARIES',
+      defaultValue: 'Windows: node, git, python, python3 · Linux/macOS: node, npm, npx, git, python, python3',
+      description:
+        'Comma-separated executable allowlist for the shell adapter. Windows defaults omit npm/npx because they are .cmd shims; .cmd/.bat shims are rejected on Windows (spawned without a shell).',
+    },
     { name: 'AEO_RATE_LIMIT_PER_MIN', defaultValue: '240', description: 'Per-key API request limit per minute (0 disables).' },
     { name: 'AEO_API_KEYS', defaultValue: '—', description: 'Optional JSON array of {id,name,role,key} keys overriding the key file.' },
     { name: 'AEO_CORS_ORIGIN', defaultValue: 'disabled', description: 'Optional single origin allowed to call /api/* cross-origin.' },
@@ -200,6 +205,9 @@
         <p>
           Each audit entry stores <code>prevHash</code> and a SHA-256 hash over the previous hash plus the stable
           JSON of the entry. Editing, removing, or reordering an event breaks the chain; verify from the Audit page.
+          The console pages history with a newest-first id cursor
+          (<code>GET /api/audit?limit=100&amp;beforeId=&lt;id&gt;</code>), and the response <code>total</code> is the
+          exact number of events in the chain.
         </p>
       </div>
       <div class="note-box">

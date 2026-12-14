@@ -7,59 +7,100 @@ export interface PipelineTemplate {
   pipeline: PipelineDefinition;
 }
 
+/**
+ * Mirrors examples/engineering-pipeline.json exactly (the default sample pipeline referenced by
+ * docs/contracts.md). Keep this constant in sync with that file.
+ */
 const engineeringPipeline: PipelineDefinition = {
-  name: 'engineering-pipeline',
-  version: '1',
+  name: 'autonomous-engineering-demo',
+  version: '1.0',
   description:
-    'Plan, implement, test, document, and review a change, with a human approval gate before the final review.',
+    'End-to-end demo pipeline: plan, implement, test and document a small module, then require human approval before review.',
   concurrency: 2,
   budget: {
-    maxDurationMs: 300000,
-    maxTaskAttempts: 12,
+    maxDurationMs: 120000,
+    maxTaskAttempts: 20,
+  },
+  metadata: {
+    notes:
+      'Deterministic demo pipeline for AEO. Commands run through the ShellAdapter allowlist (node) with no shell. Artifacts are written under ./workspace/aeo-demo relative to the workspace root. The review task is approval-gated: inspect the artifacts, approve with `aeo approve <approval-id>`, and the scheduler finishes the run.',
+    owner: 'aeo-demo',
+    tags: ['demo', 'engineering', 'approval-gate'],
   },
   tasks: [
     {
       key: 'plan',
-      name: 'Planning',
-      description: 'Break the goal into a concrete implementation plan.',
-      command: { command: 'node', args: ['examples/demo-agent.mjs', 'plan'], cwd: '.' },
+      name: 'Plan the work',
+      description: 'Analyze requirements and write workspace/aeo-demo/PLAN.md.',
+      command: {
+        command: 'node',
+        args: ['examples/demo-agent.mjs', 'plan'],
+        cwd: '.',
+        env: {},
+      },
+      maxAttempts: 1,
+      backoffMs: 250,
       timeoutMs: 30000,
     },
     {
       key: 'implement',
-      name: 'Implementation',
-      description: 'Write the code changes described by the plan.',
+      name: 'Implement module',
+      description: 'Create the todo-list module under workspace/aeo-demo/app/todo.mjs.',
+      command: {
+        command: 'node',
+        args: ['examples/demo-agent.mjs', 'implement'],
+        cwd: '.',
+        env: {},
+      },
       dependsOn: ['plan'],
-      command: { command: 'node', args: ['examples/demo-agent.mjs', 'implement'], cwd: '.' },
       maxAttempts: 2,
-      backoffMs: 500,
-      timeoutMs: 60000,
+      backoffMs: 250,
+      timeoutMs: 30000,
     },
     {
       key: 'test',
-      name: 'Tests',
-      description: 'Run the test suite and report results.',
+      name: 'Run tests',
+      description: 'Run built-in assertions against the module and write test-report.md.',
+      command: {
+        command: 'node',
+        args: ['examples/demo-agent.mjs', 'test'],
+        cwd: '.',
+        env: {},
+      },
       dependsOn: ['implement'],
-      command: { command: 'node', args: ['examples/demo-agent.mjs', 'test'], cwd: '.' },
-      maxAttempts: 2,
-      backoffMs: 500,
-      timeoutMs: 60000,
+      maxAttempts: 1,
+      backoffMs: 250,
+      timeoutMs: 30000,
     },
     {
       key: 'docs',
-      name: 'Documentation',
-      description: 'Update README and docs for the change.',
+      name: 'Write documentation',
+      description: 'Document the module public API in workspace/aeo-demo/DOCS.md.',
+      command: {
+        command: 'node',
+        args: ['examples/demo-agent.mjs', 'docs'],
+        cwd: '.',
+        env: {},
+      },
       dependsOn: ['implement'],
-      command: { command: 'node', args: ['examples/demo-agent.mjs', 'docs'], cwd: '.' },
+      maxAttempts: 1,
+      backoffMs: 250,
       timeoutMs: 30000,
     },
     {
       key: 'review',
-      name: 'Release review',
-      description: 'Human approval gate before publishing the change.',
+      name: 'Review deliverables',
+      description: 'Verify artifacts, re-run checks and write REVIEW.md. Requires operator approval first.',
+      command: {
+        command: 'node',
+        args: ['examples/demo-agent.mjs', 'review'],
+        cwd: '.',
+        env: {},
+      },
       dependsOn: ['test', 'docs'],
       approvalRequired: true,
-      command: { command: 'node', args: ['examples/demo-agent.mjs', 'review'], cwd: '.' },
+      maxAttempts: 1,
+      backoffMs: 250,
       timeoutMs: 30000,
     },
   ],
@@ -73,7 +114,7 @@ const minimalHello: PipelineDefinition = {
     {
       key: 'hello',
       name: 'Say hello',
-      command: { command: 'node', args: ['examples/demo-agent.mjs', 'hello'], cwd: '.' },
+      command: { command: 'node', args: ['-e', "console.log('Hello from AEO')"], cwd: '.' },
       timeoutMs: 30000,
     },
   ],
@@ -120,13 +161,13 @@ export const PIPELINE_TEMPLATES: PipelineTemplate[] = [
   {
     id: 'engineering',
     label: 'Engineering pipeline',
-    description: 'plan → implement → test + docs → review (approval required)',
+    description: 'plan → implement → test + docs → review (approval required) — mirrors examples/engineering-pipeline.json',
     pipeline: engineeringPipeline,
   },
   {
     id: 'minimal',
     label: 'Minimal hello',
-    description: 'One tiny task — handy for a first smoke run',
+    description: 'One tiny node -e task — handy for a first smoke run',
     pipeline: minimalHello,
   },
   {

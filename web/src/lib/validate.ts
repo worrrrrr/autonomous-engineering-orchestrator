@@ -16,22 +16,27 @@ export type ValidationResult =
   | { ok: false; errors: ValidationIssue[] };
 
 const KEY_RE = /^[A-Za-z0-9][A-Za-z0-9_-]{0,63}$/;
+const MAX_BACKOFF_MS = 3_600_000;
+const MAX_TIMEOUT_MS = 86_400_000;
+const BUDGET_FIELDS = new Set(['maxDurationMs', 'maxTaskAttempts', 'maxCostUsd']);
 
-function isRecord(value: unknown): value is Record<string, unknown> {
+function isPlainObject(value: unknown): value is Record<string, unknown> {
   return typeof value === 'object' && value !== null && !Array.isArray(value);
 }
 
-function checkCwd(cwd: string): string | null {
-  if (cwd.includes('\0')) return 'cwd must not contain null bytes';
-  if (/^[A-Za-z]:/.test(cwd) || cwd.startsWith('/') || cwd.startsWith('\\')) {
-    return 'cwd must be a relative path inside the workspace root';
+/** Mirrors src/core/pipeline.ts cwd validation: non-empty, relative, and inside the workspace root. */
+function checkCwd(value: string): string | null {
+  if (value.length === 0 || value.trim().length === 0) return 'must not be empty';
+  if (value.includes('\0')) return 'must not contain null bytes';
+  if (/^[A-Za-z]:/.test(value) || value.startsWith('/') || value.startsWith('\\')) {
+    return 'must be a relative path inside the workspace root';
   }
   let depth = 0;
-  for (const segment of cwd.split(/[\\/]+/)) {
-    if (!segment || segment === '.') continue;
-    if (segment === '..') {
+  for (const part of value.replace(/\\/g, '/').split('/')) {
+    if (part === '' || part === '.') continue;
+    if (part === '..') {
       depth -= 1;
-      if (depth < 0) return 'cwd must not escape the workspace root';
+      if (depth < 0) return 'must not escape the workspace root';
     } else {
       depth += 1;
     }
@@ -39,101 +44,202 @@ function checkCwd(cwd: string): string | null {
   return null;
 }
 
-function isStringArray(value: unknown): value is string[] {
-  return Array.isArray(value) && value.every((item) => typeof item === 'string');
+function validateStringArray(
+  value: unknown,
+  path: string,
+  push: (path: string, message: string) => void,
+  label: string,
+): string[] {
+  if (!Array.isArray(value)) {
+    push(path, `${label} must be an array of strings.`);
+    return [];
+  }
+  const out: string[] = [];
+  value.forEach((item, index) => {
+    if (typeof item !== 'string') {
+      push(`${path}[${index}]`, 'must be a string.');
+      return;
+    }
+    if (item.includes('\0')) {
+      push(`${path}[${index}]`, 'must not contain null bytes.');
+      return;
+    }
+    out.push(item);
+  });
+  return out;
 }
 
-function isStringRecord(value: unknown): value is Record<string, string> {
-  return isRecord(value) && Object.values(value).every((item) => typeof item === 'string');
+function validateEnv(
+  value: unknown,
+  path: string,
+  push: (path: string, message: string) => void,
+): Record<string, string> {
+  if (!isPlainObject(value)) {
+    push(path, 'env must be an object with string values.');
+    return {};
+  }
+  const out: Record<string, string> = {};
+  for (const [key, val] of Object.entries(value)) {
+    if (key.length === 0 || key.includes('=') || key.includes('\0')) {
+      push(path, `Invalid environment variable name "${key}".`);
+      continue;
+    }
+    if (typeof val !== 'string') {
+      push(`${path}.${key}`, 'must be a string.');
+      continue;
+    }
+    if (val.includes('\0')) {
+      push(`${path}.${key}`, 'must not contain null bytes.');
+      continue;
+    }
+    out[key] = val;
+  }
+  return out;
+}
+
+function normalizeJsonObject(
+  value: unknown,
+  path: string,
+  label: string,
+  push: (path: string, message: string) => void,
+): Record<string, unknown> {
+  if (!isPlainObject(value)) {
+    push(path, `${label} must be an object.`);
+    return {};
+  }
+  try {
+    const json = JSON.stringify(value);
+    if (json === undefined) {
+      push(path, `${label} must be JSON-serializable.`);
+      return {};
+    }
+    const parsed: unknown = JSON.parse(json);
+    if (!isPlainObject(parsed)) {
+      push(path, `${label} must be a JSON object.`);
+      return {};
+    }
+    return parsed;
+  } catch {
+    push(path, `${label} must be JSON-serializable.`);
+    return {};
+  }
+}
+
+function readInteger(
+  value: unknown,
+  path: string,
+  min: number,
+  max: number,
+  fallback: number,
+  push: (path: string, message: string) => void,
+): number {
+  if (value === undefined) return fallback;
+  if (typeof value !== 'number' || !Number.isFinite(value) || !Number.isInteger(value)) {
+    push(path, `must be an integer between ${min} and ${max}.`);
+    return fallback;
+  }
+  if (value < min || value > max) {
+    push(path, `must be between ${min} and ${max}.`);
+    return fallback;
+  }
+  return value;
+}
+
+function validateBudgetValue(
+  value: Record<string, unknown>,
+  push: (path: string, message: string) => void,
+): Budget {
+  const budget: Budget = {};
+  for (const key of Object.keys(value)) {
+    if (!BUDGET_FIELDS.has(key)) push(`budget.${key}`, 'is an unknown budget field.');
+  }
+  if (value.maxDurationMs !== undefined) {
+    const n = value.maxDurationMs;
+    if (typeof n !== 'number' || !Number.isFinite(n) || !Number.isInteger(n) || n <= 0) {
+      push('budget.maxDurationMs', 'must be a positive integer (milliseconds).');
+    } else {
+      budget.maxDurationMs = n;
+    }
+  }
+  if (value.maxTaskAttempts !== undefined) {
+    const n = value.maxTaskAttempts;
+    if (typeof n !== 'number' || !Number.isFinite(n) || !Number.isInteger(n) || n < 1) {
+      push('budget.maxTaskAttempts', 'must be a positive integer.');
+    } else {
+      budget.maxTaskAttempts = n;
+    }
+  }
+  if (value.maxCostUsd !== undefined) {
+    const n = value.maxCostUsd;
+    if (typeof n !== 'number' || !Number.isFinite(n) || n <= 0) {
+      push('budget.maxCostUsd', 'must be a positive finite number.');
+    } else {
+      budget.maxCostUsd = n;
+    }
+  }
+  return budget;
 }
 
 /**
- * Validate and normalize a pipeline definition. Mirrors the server-side contract rules so the
- * New Run form can give friendly errors before submitting.
+ * Validate and normalize a pipeline definition. Mirrors the server-side rules in
+ * src/core/pipeline.ts so the New Run editor and demo mode accept/reject the same inputs.
  */
 export function validatePipeline(input: unknown): ValidationResult {
   const errors: ValidationIssue[] = [];
   const push = (path: string, message: string) => errors.push({ path, message });
 
-  if (!isRecord(input)) {
+  if (!isPlainObject(input)) {
     return { ok: false, errors: [{ path: '$', message: 'Pipeline must be a JSON object.' }] };
   }
 
-  const name = input.name;
-  if (typeof name !== 'string' || name.trim().length === 0) {
+  const rawName = input.name;
+  if (typeof rawName !== 'string' || rawName.trim().length === 0) {
     push('name', 'Pipeline name must be a non-empty string.');
+  } else if (rawName.includes('\0')) {
+    push('name', 'Pipeline name must not contain null bytes.');
   }
 
   let version: string | undefined;
-  if (input.version !== undefined) {
+  if (input.version !== undefined && input.version !== null) {
     if (typeof input.version !== 'string') push('version', 'version must be a string.');
     else version = input.version;
   }
 
   let description: string | undefined;
-  if (input.description !== undefined) {
+  if (input.description !== undefined && input.description !== null) {
     if (typeof input.description !== 'string') push('description', 'description must be a string.');
     else description = input.description;
   }
 
-  let concurrency = 2;
-  if (input.concurrency !== undefined) {
-    if (typeof input.concurrency !== 'number' || !Number.isInteger(input.concurrency) || input.concurrency < 1 || input.concurrency > 32) {
-      push('concurrency', 'concurrency must be an integer between 1 and 32.');
-    } else {
-      concurrency = input.concurrency;
-    }
-  }
+  const concurrency = readInteger(input.concurrency, 'concurrency', 1, 32, 2, push);
 
-  let budget: Budget = {};
+  let budget: Budget | undefined;
   if (input.budget !== undefined) {
-    if (!isRecord(input.budget)) {
-      push('budget', 'budget must be an object.');
-    } else {
-      const b = input.budget;
-      const normalized: Budget = {};
-      for (const field of ['maxDurationMs', 'maxTaskAttempts', 'maxCostUsd'] as const) {
-        if (b[field] !== undefined) {
-          const v = b[field];
-          if (typeof v !== 'number' || !Number.isFinite(v) || v < 0) {
-            push(`budget.${field}`, `${field} must be a non-negative number.`);
-          } else {
-            normalized[field] = v;
-          }
-        }
-      }
-      budget = normalized;
-    }
+    if (!isPlainObject(input.budget)) push('budget', 'budget must be an object.');
+    else budget = validateBudgetValue(input.budget, push);
   }
 
   let metadata: Record<string, unknown> = {};
   if (input.metadata !== undefined) {
-    if (!isRecord(input.metadata)) push('metadata', 'metadata must be an object.');
-    else metadata = input.metadata;
+    metadata = normalizeJsonObject(input.metadata, 'metadata', 'metadata', push);
   }
 
   const rawTasks = input.tasks;
-  if (!Array.isArray(rawTasks) || rawTasks.length === 0) {
-    push('tasks', 'tasks must be a non-empty array.');
+  if (!Array.isArray(rawTasks)) {
+    push('tasks', 'tasks must be an array.');
     return { ok: false, errors };
   }
-  if (rawTasks.length > 200) {
-    push('tasks', 'tasks must contain at most 200 entries.');
+  if (rawTasks.length === 0) {
+    push('tasks', 'tasks must contain at least one task.');
+    return { ok: false, errors };
   }
 
-  interface ParsedTask {
-    index: number;
-    key: string | null;
-    dependsOn: string[];
-    def: TaskDefinition;
-  }
-
-  const parsed: ParsedTask[] = [];
+  const parsed: Array<{ index: number; key: string | null; dependsOn: string[]; def: TaskDefinition }> = [];
   const seenKeys = new Map<string, number>();
 
   rawTasks.forEach((raw, index) => {
     const path = `tasks[${index}]`;
-    if (!isRecord(raw)) {
+    if (!isPlainObject(raw)) {
       push(path, 'Task must be an object.');
       return;
     }
@@ -151,129 +257,116 @@ export function validatePipeline(input: unknown): ValidationResult {
       }
     }
 
-    let taskName: string | undefined;
-    if (raw.name !== undefined) {
-      if (typeof raw.name !== 'string') push(`${path}.name`, 'name must be a string.');
-      else taskName = raw.name;
+    let taskName = key ?? `task_${index}`;
+    if (raw.name !== undefined && raw.name !== null) {
+      if (typeof raw.name !== 'string' || raw.name.trim().length === 0) {
+        push(`${path}.name`, 'name must be a non-empty string.');
+      } else {
+        taskName = raw.name;
+      }
     }
 
     let taskDescription: string | undefined;
-    if (raw.description !== undefined) {
+    if (raw.description !== undefined && raw.description !== null) {
       if (typeof raw.description !== 'string') push(`${path}.description`, 'description must be a string.');
+      else if (raw.description.includes('\0')) push(`${path}.description`, 'description must not contain null bytes.');
       else taskDescription = raw.description;
     }
 
-    let command: CommandSpec | null = null;
-    if (!isRecord(raw.command)) {
+    let command: CommandSpec = { command: '', args: [], cwd: '.', env: {} };
+    if (!isPlainObject(raw.command)) {
       push(`${path}.command`, 'command must be an object with a command string.');
     } else {
       const cmd = raw.command;
-      let commandName: string | null = null;
+      let commandName = '';
       if (typeof cmd.command !== 'string' || cmd.command.trim().length === 0) {
         push(`${path}.command.command`, 'command.command must be a non-empty string.');
+      } else if (cmd.command.includes('\0')) {
+        push(`${path}.command.command`, 'command.command must not contain null bytes.');
       } else {
         commandName = cmd.command;
       }
+
       let args: string[] = [];
       if (cmd.args !== undefined) {
-        if (!isStringArray(cmd.args)) push(`${path}.command.args`, 'command.args must be an array of strings.');
-        else args = cmd.args;
+        args = validateStringArray(cmd.args, `${path}.command.args`, push, 'command.args');
       }
+
       let cwd = '.';
       if (cmd.cwd !== undefined) {
         if (typeof cmd.cwd !== 'string') {
           push(`${path}.command.cwd`, 'command.cwd must be a string.');
         } else {
           const cwdError = checkCwd(cmd.cwd);
-          if (cwdError) push(`${path}.command.cwd`, cwdError);
+          if (cwdError) push(`${path}.command.cwd`, `command.cwd ${cwdError}.`);
           else cwd = cmd.cwd;
         }
       }
+
       let env: Record<string, string> = {};
       if (cmd.env !== undefined) {
-        if (!isStringRecord(cmd.env)) push(`${path}.command.env`, 'command.env must be an object of string values.');
-        else env = cmd.env;
+        env = validateEnv(cmd.env, `${path}.command.env`, push);
       }
-      if (commandName !== null) {
-        command = { command: commandName, args, cwd, env };
-      }
+
+      command = { command: commandName, args, cwd, env };
     }
 
     let dependsOn: string[] = [];
     if (raw.dependsOn !== undefined) {
-      if (!isStringArray(raw.dependsOn)) {
-        push(`${path}.dependsOn`, 'dependsOn must be an array of task keys.');
-      } else {
-        const unique: string[] = [];
-        for (const dep of raw.dependsOn) {
-          if (typeof dep !== 'string' || dep.length === 0) {
-            push(`${path}.dependsOn`, 'dependsOn entries must be non-empty strings.');
-            continue;
-          }
-          if (!unique.includes(dep)) unique.push(dep);
+      const deps = validateStringArray(raw.dependsOn, `${path}.dependsOn`, push, 'dependsOn');
+      const seen = new Set<string>();
+      for (const dep of deps) {
+        if (dep.length === 0) {
+          push(`${path}.dependsOn`, 'Dependency keys must not be empty.');
+          continue;
         }
-        dependsOn = unique;
+        if (!seen.has(dep)) {
+          seen.add(dep);
+          dependsOn.push(dep);
+        }
       }
     }
 
-    let maxAttempts = 1;
-    if (raw.maxAttempts !== undefined) {
-      if (typeof raw.maxAttempts !== 'number' || !Number.isInteger(raw.maxAttempts) || raw.maxAttempts < 1 || raw.maxAttempts > 10) {
-        push(`${path}.maxAttempts`, 'maxAttempts must be an integer between 1 and 10.');
-      } else {
-        maxAttempts = raw.maxAttempts;
-      }
-    }
-
-    let backoffMs = 250;
-    if (raw.backoffMs !== undefined) {
-      if (typeof raw.backoffMs !== 'number' || !Number.isFinite(raw.backoffMs) || raw.backoffMs < 0) {
-        push(`${path}.backoffMs`, 'backoffMs must be a non-negative number.');
-      } else {
-        backoffMs = raw.backoffMs;
-      }
-    }
-
-    let timeoutMs = 60_000;
-    if (raw.timeoutMs !== undefined) {
-      if (typeof raw.timeoutMs !== 'number' || !Number.isFinite(raw.timeoutMs) || raw.timeoutMs <= 0) {
-        push(`${path}.timeoutMs`, 'timeoutMs must be a positive number.');
-      } else {
-        timeoutMs = raw.timeoutMs;
-      }
-    }
+    const maxAttempts = readInteger(raw.maxAttempts, `${path}.maxAttempts`, 1, 10, 1, push);
+    const backoffMs = readInteger(raw.backoffMs, `${path}.backoffMs`, 0, MAX_BACKOFF_MS, 250, push);
+    const timeoutMs = readInteger(raw.timeoutMs, `${path}.timeoutMs`, 1, MAX_TIMEOUT_MS, 60_000, push);
 
     let approvalRequired = false;
     if (raw.approvalRequired !== undefined) {
-      if (typeof raw.approvalRequired !== 'boolean') push(`${path}.approvalRequired`, 'approvalRequired must be a boolean.');
-      else approvalRequired = raw.approvalRequired;
+      if (typeof raw.approvalRequired !== 'boolean') {
+        push(`${path}.approvalRequired`, 'approvalRequired must be a boolean.');
+      } else {
+        approvalRequired = raw.approvalRequired;
+      }
     }
 
     let idempotencyKey: string | undefined;
-    if (raw.idempotencyKey !== undefined) {
-      if (typeof raw.idempotencyKey !== 'string') push(`${path}.idempotencyKey`, 'idempotencyKey must be a string.');
-      else idempotencyKey = raw.idempotencyKey;
+    if (raw.idempotencyKey !== undefined && raw.idempotencyKey !== null) {
+      if (typeof raw.idempotencyKey !== 'string' || raw.idempotencyKey.trim().length === 0) {
+        push(`${path}.idempotencyKey`, 'idempotencyKey must be a non-empty string.');
+      } else {
+        idempotencyKey = raw.idempotencyKey;
+      }
     }
 
     let taskMetadata: Record<string, unknown> = {};
     if (raw.metadata !== undefined) {
-      if (!isRecord(raw.metadata)) push(`${path}.metadata`, 'metadata must be an object.');
-      else taskMetadata = raw.metadata;
+      taskMetadata = normalizeJsonObject(raw.metadata, `${path}.metadata`, 'metadata', push);
     }
 
     const def: TaskDefinition = {
       key: key ?? `task_${index}`,
-      name: taskName ?? key ?? `task_${index}`,
-      description: taskDescription,
-      command: command ?? { command: '', args: [], cwd: '.', env: {} },
+      name: taskName,
+      command,
       dependsOn,
       maxAttempts,
       backoffMs,
       timeoutMs,
       approvalRequired,
-      idempotencyKey,
       metadata: taskMetadata,
     };
+    if (taskDescription !== undefined) def.description = taskDescription;
+    if (idempotencyKey !== undefined) def.idempotencyKey = idempotencyKey;
     parsed.push({ index, key, dependsOn, def });
   });
 
@@ -294,7 +387,7 @@ export function validatePipeline(input: unknown): ValidationResult {
         push(path, `Unknown dependency "${dep}"${item.key ? ` in task "${item.key}"` : ''}.`);
       }
     }
-    if (item.key) graph.set(item.key, item.dependsOn.filter((dep) => keySet.has(dep)));
+    if (item.key) graph.set(item.key, item.dependsOn.filter((dep) => keySet.has(dep) && dep !== item.key));
   }
 
   // Cycle detection with DFS (0 = unvisited, 1 = visiting, 2 = done).
@@ -331,34 +424,16 @@ export function validatePipeline(input: unknown): ValidationResult {
 
   if (errors.length > 0) return { ok: false, errors };
 
-  const tasks: TaskDefinition[] = parsed.map((item) => ({
-    key: item.def.key,
-    name: item.def.name ?? item.def.key,
-    ...(item.def.description !== undefined ? { description: item.def.description } : {}),
-    command: {
-      command: item.def.command.command,
-      args: item.def.command.args ?? [],
-      cwd: item.def.command.cwd ?? '.',
-      env: item.def.command.env ?? {},
-    },
-    dependsOn: item.def.dependsOn ?? [],
-    maxAttempts: item.def.maxAttempts ?? 1,
-    backoffMs: item.def.backoffMs ?? 250,
-    timeoutMs: item.def.timeoutMs ?? 60_000,
-    approvalRequired: item.def.approvalRequired ?? false,
-    ...(item.def.idempotencyKey !== undefined ? { idempotencyKey: item.def.idempotencyKey } : {}),
-    metadata: item.def.metadata ?? {},
-  }));
-
+  const tasks: TaskDefinition[] = parsed.map((item) => item.def);
   const pipeline: PipelineDefinition = {
-    name: (name as string).trim(),
-    ...(version !== undefined ? { version } : {}),
-    ...(description !== undefined ? { description } : {}),
+    name: rawName as string,
     concurrency,
-    budget,
     tasks,
     metadata,
   };
+  if (version !== undefined) pipeline.version = version;
+  if (description !== undefined) pipeline.description = description;
+  if (budget !== undefined && input.budget !== undefined) pipeline.budget = budget;
   return { ok: true, pipeline };
 }
 

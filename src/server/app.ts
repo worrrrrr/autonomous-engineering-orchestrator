@@ -145,7 +145,8 @@ function sendJson(res: ServerResponse, status: number, body: unknown, extraHeade
   if (extraHeaders) {
     for (const [key, value] of Object.entries(extraHeaders)) res.setHeader(key, value);
   }
-  res.end(payload);
+  const isHead = res.req?.method?.toUpperCase() === 'HEAD';
+  res.end(isHead ? undefined : payload);
 }
 
 function sendError(
@@ -718,9 +719,11 @@ export function createApp(options: ServerOptions = {}): AppInstance {
     pathname: string,
     auth: AuthIdentity | null,
   ): Promise<void> {
-    // GET /api/me
+    const isRead = method === 'GET' || method === 'HEAD';
+
+    // GET /api/me (HEAD supported)
     if (pathname === '/api/me') {
-      if (method !== 'GET') throw new HttpError(405, 'METHOD_NOT_ALLOWED', 'Method not allowed');
+      if (!isRead) throw new HttpError(405, 'METHOD_NOT_ALLOWED', 'Method not allowed');
       const identity = requireAuth(auth);
       sendJson(res, 200, { name: identity.name, role: identity.role, id: identity.id });
       return;
@@ -750,7 +753,7 @@ export function createApp(options: ServerOptions = {}): AppInstance {
         sendJson(res, result.created ? 201 : 200, { run: result.run, replayed: !result.created });
         return;
       }
-      if (method === 'GET') {
+      if (isRead) {
         requireAuth(auth);
         const status = parseRunStatusQuery(url.searchParams.get('status'));
         const limit = parseQueryInt(url.searchParams.get('limit'), 'limit', { min: 1, max: 500 });
@@ -769,11 +772,22 @@ export function createApp(options: ServerOptions = {}): AppInstance {
     // /api/runs/:id/stream
     let match = /^\/api\/runs\/([^/]+)\/stream$/.exec(pathname);
     if (match) {
-      if (method !== 'GET') throw new HttpError(405, 'METHOD_NOT_ALLOWED', 'Method not allowed');
+      if (!isRead) throw new HttpError(405, 'METHOD_NOT_ALLOWED', 'Method not allowed');
       const identity = requireAuth(auth);
       void identity;
       const runId = safeDecodeSegment(match[1] ?? '');
       const after = parseQueryInt(url.searchParams.get('after'), 'after', { min: 0 }) ?? 0;
+      if (method === 'HEAD') {
+        const run = store.getRun(runId);
+        if (!run) throw new HttpError(404, 'NOT_FOUND', `Run not found: ${runId}`);
+        res.statusCode = 200;
+        res.setHeader('Content-Type', 'text/event-stream; charset=utf-8');
+        res.setHeader('Cache-Control', 'no-cache, no-transform');
+        res.setHeader('Connection', 'keep-alive');
+        res.setHeader('X-Accel-Buffering', 'no');
+        res.end();
+        return;
+      }
       handleStream(req, res, runId, after);
       return;
     }
@@ -781,7 +795,7 @@ export function createApp(options: ServerOptions = {}): AppInstance {
     // /api/runs/:id/events
     match = /^\/api\/runs\/([^/]+)\/events$/.exec(pathname);
     if (match) {
-      if (method !== 'GET') throw new HttpError(405, 'METHOD_NOT_ALLOWED', 'Method not allowed');
+      if (!isRead) throw new HttpError(405, 'METHOD_NOT_ALLOWED', 'Method not allowed');
       requireAuth(auth);
       const runId = safeDecodeSegment(match[1] ?? '');
       const run = store.getRun(runId);
@@ -796,7 +810,7 @@ export function createApp(options: ServerOptions = {}): AppInstance {
     // /api/runs/:id/tasks/:taskId/attempts
     match = /^\/api\/runs\/([^/]+)\/tasks\/([^/]+)\/attempts$/.exec(pathname);
     if (match) {
-      if (method !== 'GET') throw new HttpError(405, 'METHOD_NOT_ALLOWED', 'Method not allowed');
+      if (!isRead) throw new HttpError(405, 'METHOD_NOT_ALLOWED', 'Method not allowed');
       requireAuth(auth);
       const runId = safeDecodeSegment(match[1] ?? '');
       const taskId = safeDecodeSegment(match[2] ?? '');
@@ -825,13 +839,13 @@ export function createApp(options: ServerOptions = {}): AppInstance {
     // /api/runs/:id
     match = /^\/api\/runs\/([^/]+)$/.exec(pathname);
     if (match) {
-      if (method !== 'GET') throw new HttpError(405, 'METHOD_NOT_ALLOWED', 'Method not allowed');
+      if (!isRead) throw new HttpError(405, 'METHOD_NOT_ALLOWED', 'Method not allowed');
       requireAuth(auth);
       const runId = safeDecodeSegment(match[1] ?? '');
       const run = store.getRun(runId);
       if (!run) throw new HttpError(404, 'NOT_FOUND', `Run not found: ${runId}`);
       const tasks: Task[] = store.getTasks(runId);
-      const approvals = store.listApprovals({ runId, limit: 1000 });
+      const approvals = store.listApprovalsForRun(run.id);
       const attempts: Attempt[] = store.listAttempts(runId);
       const detail: RunDetail = { run, tasks, approvals, attempts };
       sendJson(res, 200, detail);
@@ -840,11 +854,12 @@ export function createApp(options: ServerOptions = {}): AppInstance {
 
     // /api/approvals
     if (pathname === '/api/approvals') {
-      if (method !== 'GET') throw new HttpError(405, 'METHOD_NOT_ALLOWED', 'Method not allowed');
+      if (!isRead) throw new HttpError(405, 'METHOD_NOT_ALLOWED', 'Method not allowed');
       requireAuth(auth);
       const status = parseApprovalStatusQuery(url.searchParams.get('status'));
       const runId = url.searchParams.get('runId') || undefined;
-      const limit = parseQueryInt(url.searchParams.get('limit'), 'limit', { min: 1, max: 1000 });
+      const limitRaw = parseQueryInt(url.searchParams.get('limit'), 'limit', { min: 1, max: 1_000_000 });
+      const limit = limitRaw !== undefined ? Math.min(limitRaw, 1000) : undefined;
       const filter: { status?: ApprovalStatus; runId?: string; limit?: number } = {};
       if (status !== undefined) filter.status = status;
       if (runId !== undefined) filter.runId = runId;
@@ -885,7 +900,7 @@ export function createApp(options: ServerOptions = {}): AppInstance {
 
     // /api/audit/verify
     if (pathname === '/api/audit/verify') {
-      if (method !== 'GET') throw new HttpError(405, 'METHOD_NOT_ALLOWED', 'Method not allowed');
+      if (!isRead) throw new HttpError(405, 'METHOD_NOT_ALLOWED', 'Method not allowed');
       requireAdmin(auth);
       const verification: AuditVerification = store.verifyAudit();
       sendJson(res, 200, verification);
@@ -894,16 +909,19 @@ export function createApp(options: ServerOptions = {}): AppInstance {
 
     // /api/audit
     if (pathname === '/api/audit') {
-      if (method !== 'GET') throw new HttpError(405, 'METHOD_NOT_ALLOWED', 'Method not allowed');
+      if (!isRead) throw new HttpError(405, 'METHOD_NOT_ALLOWED', 'Method not allowed');
       requireAdmin(auth);
-      const limit = parseQueryInt(url.searchParams.get('limit'), 'limit', { min: 1, max: 5000 });
-      const offset = parseQueryInt(url.searchParams.get('offset'), 'offset', { min: 0 });
+      const limitRaw = parseQueryInt(url.searchParams.get('limit'), 'limit', { min: 1, max: 1_000_000 });
+      const limit = Math.min(limitRaw ?? 100, 1000);
+      const offset = parseQueryInt(url.searchParams.get('offset'), 'offset', { min: 0 }) ?? 0;
+      const beforeId = parseQueryInt(url.searchParams.get('beforeId'), 'beforeId', { min: 1 });
       const events = store.listAudit({
-        ...(limit !== undefined ? { limit } : {}),
-        ...(offset !== undefined ? { offset } : {}),
+        limit,
+        offset,
+        ...(beforeId !== undefined ? { beforeId } : {}),
       });
-      const allForTotal = store.listAudit({ limit: 1_000_000, offset: 0 });
-      sendJson(res, 200, { events, total: allForTotal.length });
+      const total = store.countAudit();
+      sendJson(res, 200, { events, total });
       return;
     }
 
@@ -954,7 +972,7 @@ export function createApp(options: ServerOptions = {}): AppInstance {
         res.setHeader('Access-Control-Allow-Origin', config.corsOrigin);
         res.setHeader('Vary', 'Origin');
         res.setHeader('Access-Control-Allow-Headers', 'Authorization, Content-Type, Idempotency-Key, X-Request-Id');
-        res.setHeader('Access-Control-Allow-Methods', 'GET, POST, OPTIONS');
+        res.setHeader('Access-Control-Allow-Methods', 'GET, HEAD, POST, OPTIONS');
         res.setHeader('Access-Control-Max-Age', '600');
       }
       if (method === 'OPTIONS' && pathname.startsWith('/api')) {
@@ -1000,10 +1018,11 @@ export function createApp(options: ServerOptions = {}): AppInstance {
         const token = extractBearer(req);
         const auth = token ? verifyApiKey(config.dataDir, token, config.env) : null;
         authForLog = auth;
+        const rateKey = auth ? `key:${auth.id}` : `ip:${clientIp(req)}`;
+        if (!applyRateLimit(rateKey, res)) return;
         if (!auth) {
           throw new HttpError(401, 'UNAUTHORIZED', 'Authentication required', undefined);
         }
-        if (!applyRateLimit(`key:${auth.id}`, res)) return;
         const text = renderMetrics(store, counters);
         res.statusCode = 200;
         res.setHeader('Content-Type', 'text/plain; version=0.0.4; charset=utf-8');

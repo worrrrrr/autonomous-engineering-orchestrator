@@ -4,15 +4,9 @@
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import type { OrchestratorConfig } from '../core/scheduler.ts';
+import { DEFAULT_ALLOWED_BINARIES } from '../core/executor.ts';
 
-export const DEFAULT_ALLOWED_BINARIES: readonly string[] = [
-  'node',
-  'npm',
-  'npx',
-  'git',
-  'python',
-  'python3',
-];
+export { DEFAULT_ALLOWED_BINARIES } from '../core/executor.ts';
 
 export interface ServerConfig {
   dataDir: string;

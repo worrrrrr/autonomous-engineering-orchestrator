@@ -73,13 +73,16 @@ or delete files outside your ownership.
 - `getTask(taskId: string): Task | undefined`
 - `listAttempts(runId: string, taskId?: string): Attempt[]` chronological (oldest first)
 - `getApproval(id: string): Approval | undefined`
-- `listApprovals(filter?: { status?: ApprovalStatus; runId?: string; limit?: number }): Approval[]` newest first
+- `listApprovals(filter?: { status?: ApprovalStatus; runId?: string; limit?: number }): Approval[]` newest first, default limit 100, max 1000
+- `listApprovalsForRun(runId: string): Approval[]` all approvals for a run, newest first, unbounded
+- `cancelPendingApprovalsForRun(runId: string, opts?: { at?: string; by?: string; note?: string }): number` cancels ALL pending approvals for the run
 - `listEvents(runId: string, afterSeq?: number, limit?: number): RunEvent[]` ascending seq (`seq > afterSeq`), default limit 500 max 2000
 - `appendEvent(runId: string, type: string, payload: Record<string, unknown>): RunEvent`
   inserts and invokes `options.onEvent` after insert (never let listener exceptions break state transitions).
 - `appendAudit(input: AuditInput): AuditEvent` — serialized transaction, computes
   `prevHash` from last audit row (GENESIS_HASH first), stable hash, inserts.
-- `listAudit(opts?: { limit?: number; offset?: number }): AuditEvent[]` newest first (descending id)
+- `listAudit(opts?: { limit?: number; offset?: number; beforeId?: number }): AuditEvent[]` newest first (descending id), optional `id < beforeId` cursor, default limit 100, max 1000
+- `countAudit(): number` exact row count for `/api/audit` `total`
 - `verifyAudit(): AuditVerification` — loads ascending and runs `verifyAuditChain`.
 - `getStats(): { runsByStatus: Record<string, number>; tasksByStatus: Record<string, number>; attemptsTotal: number }`
 - `subscribe(listener: (event: RunEvent) => void): () => void` — also receives every
@@ -93,9 +96,11 @@ or delete files outside your ownership.
 `src/core/executor.ts`
 - `class ShellAdapter implements WorkerAdapter` (`name = 'shell'`)
   - `constructor(options?: { allowedBinaries?: string[]; baseEnv?: Record<string,string>; maxOutputBytes?: number })`
-  - default allowed binaries: `['node','npm','npx','git','python','python3']`.
-  - Validates the binary basename against the allowlist (allow `.exe`/`.cmd` suffix
-    on Windows by comparing stripped basename); reject with clear error if not allowed.
+  - default allowed binaries are platform-aware: Windows `['node','git','python','python3']`
+    (no `npm`/`npx`, which are `.cmd` shims); Linux/macOS `['node','npm','npx','git','python','python3']`.
+  - Validates the binary basename against the allowlist (allow `.exe` suffix on Windows
+    by comparing stripped basename); explicitly rejects `.cmd`/`.bat` commands on Windows
+    with a clear error (batch shims cannot be spawned with `shell:false`).
   - Resolves `cwd` from `context.cwd`; spawn without shell, `windowsHide: true`,
     safe env base (PATH, PATHEXT, SystemRoot, windir, ComSpec, TEMP, TMP, HOME,
     USERPROFILE, APPDATA, LOCALAPPDATA) + task env; strip keys matching
@@ -149,8 +154,11 @@ or delete files outside your ownership.
   and `task.waiting_approval`, run status recomputed (`waiting_approval` if nothing
   running, else `running`). Never create duplicate approvals on later ticks.
 - Execution: atomic claim (`pending` → `running`), attempt row `running` with
-  attemptNo = task.attempt, task.attempt incremented, lease expiry set, start
-  heartbeat extending lease while adapter runs. On success: attempt `succeeded`,
+  attemptNo = MAX(previous attempt_no for this task) + 1 (monotonic attempt-row sequence;
+  equals task.attempt unless an earlier attempt was cancelled by graceful stop), task.attempt
+  incremented (logical consumed-attempt count), lease expiry set, start heartbeat extending
+  lease while adapter runs. Graceful stop restores task.attempt so it does not consume retry
+  budget while keeping cancelled attempt history rows and unique attempt numbers. On success: attempt `succeeded`,
   task `succeeded` (exitCode, finishedAt), emit `task.succeeded`, continue.
   On non-zero exit or adapter error: attempt `failed`/`timed_out`,
   if task.attempt < maxAttempts and run still active: task back to `pending`,
@@ -178,7 +186,7 @@ or delete files outside your ownership.
   never change. When all tasks `succeeded` → run `succeeded`, finishedAt, event
   `run.completed`, audit `run.completed`.
 - `recordAudit` is Store.appendAudit; actor convention: `key:<id> (<name>)` from
-  API, CLI `cli:<func>`; scheduler `system`.
+  API clients and CLI mutations (CLI uses the HTTP API); scheduler `system`.
 - Events (use these exact `type` strings where applicable): `run.created`,
   `run.status`, `run.completed`, `run.cancelled`, `task.started`, `task.succeeded`,
   `task.failed`, `task.retrying`, `task.cancelled`, `task.waiting_approval`,
@@ -234,10 +242,10 @@ HTTP API (JSON; errors `{ "error": { "code", "message", "details"? } }`):
   cleans up on request close.
 - `GET /api/runs/:id/tasks/:taskId/attempts` → `{ attempts: Attempt[] }`
   (`taskId` is task id; 404 if run/task mismatch).
-- `GET /api/approvals?status=&runId=` → `{ approvals: Approval[] }`
+- `GET /api/approvals?status=&runId=&limit=` → `{ approvals: Approval[] }` (limit 1..1000, default 100; larger values are clamped to 1000; run detail returns ALL approvals for the run via `listApprovalsForRun`)
 - `POST /api/approvals/:id/approve` (operator+) body `{ note?: string }` → `{ approval, run }`
 - `POST /api/approvals/:id/reject` (operator+) body `{ note?: string }` → `{ approval, run }`
-- `GET /api/audit?limit=&offset=` (admin only) → `{ events: AuditEvent[], total: number }`
+- `GET /api/audit?limit=&offset=&beforeId=` (admin only) → `{ events: AuditEvent[], total: number }` (`total` is exact `countAudit()`; limit 1..1000, default 100, larger values clamp to 1000; `beforeId` cursor returns `id < beforeId`)
 - `GET /api/audit/verify` (admin only) → `AuditVerification`
 - `GET /metrics` (any key) → Prometheus text; include `aeo_runs_by_status{status="..."}`,
   `aeo_tasks_by_status{status="..."}`, `aeo_attempts_total`, `aeo_http_requests_total{method,status}`,
@@ -251,7 +259,9 @@ HTTP API (JSON; errors `{ "error": { "code", "message", "details"? } }`):
   script-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data:;
   connect-src 'self'; font-src 'self'` on HTML responses (adjust if needed for
   built assets, but keep scripts self-only). JSON body limit 1 MiB → 413.
-  Rate limit per API key (or IP for unauth) fixed window 60s → 429 with Retry-After.
+  Rate limit per API key (or IP for unauth) fixed window 60s → 429 with Retry-After on
+  `/api/*` and `/metrics` (applied before auth rejection); health/readiness/static exempt.
+  HEAD is supported on API GET routes with the same RBAC and no body.
   Request ID header `X-Request-Id` echoed; structured JSON logs via `src/server/logger.ts`
   (redact secrets via core/redact).
 - CORS: disabled by default; if `AEO_CORS_ORIGIN` set, allow that single origin for

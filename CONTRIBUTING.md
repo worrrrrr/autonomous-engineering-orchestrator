@@ -75,7 +75,11 @@ File ownership is listed in `docs/contracts.md`. In short:
   Use `.ts` extensions on relative imports and `import type` for type-only imports.
 - **Security-sensitive changes** (auth/RBAC, `ShellAdapter`, cwd/env handling, redaction,
   audit hashing, idempotency, HTTP limits/static serving, installers) must update
-  `docs/threat-model.md` when the model changes and add or update tests.
+  `docs/threat-model.md` when the model changes and add or update tests. Keep the
+  platform-specific `ShellAdapter` defaults intact (Windows default allowlist is
+  `node,git,python,python3` and explicit `.cmd`/`.bat` commands are rejected; Linux/macOS also
+  allow `npm`/`npx`). Audit rows are written for run lifecycle and approval decisions; task
+  progress uses run events.
 - **Scheduler changes** must preserve: terminal states are final, idempotent run creation,
   atomic claims, lease recovery, budget enforcement, approval deduplication and concurrency
   caps. Add tests that call `tick()` directly for determinism.

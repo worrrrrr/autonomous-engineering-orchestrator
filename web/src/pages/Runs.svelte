@@ -26,22 +26,47 @@
     { value: 'cancelled', label: 'Cancelled' },
   ];
 
+  const PAGE_SIZE = 100;
+
   let runs = $state<Run[] | null>(null);
   let loading = $state(true);
+  let loadingMore = $state(false);
+  let hasMore = $state(false);
+  let loadMoreError = $state<string | null>(null);
   let error = $state<string | null>(null);
   let refreshing = $state(false);
   let filter = $state<FilterValue>('all');
   let search = $state('');
   let nowMs = $state(Date.now());
-  let inFlight = false;
+  let inFlight = $state(false);
+  let nextOffset = 0;
 
   async function refresh(silent = false) {
-    if (inFlight) return;
+    if (inFlight || loadingMore) return;
     inFlight = true;
     if (!silent) refreshing = true;
+    const keepLoadedPages = silent && runs !== null && runs.length > PAGE_SIZE;
     try {
-      const list = await client.listRuns({ limit: 200 });
-      runs = list;
+      const page = await client.listRuns({ limit: PAGE_SIZE, offset: 0 });
+      if (!keepLoadedPages) {
+        runs = page;
+        nextOffset = page.length;
+        hasMore = page.length === PAGE_SIZE;
+        loadMoreError = null;
+      } else {
+        // Keep older loaded pages, refresh the newest page (newest wins; dedupe by id).
+        const byId = new Map<string, Run>();
+        for (const run of runs ?? []) byId.set(run.id, run);
+        const known = new Set(byId.keys());
+        let newOnes = 0;
+        for (const run of page) {
+          if (!known.has(run.id)) newOnes += 1;
+          byId.set(run.id, run);
+        }
+        runs = [...byId.values()].sort((a, b) => b.createdAt.localeCompare(a.createdAt));
+        // New runs at the top shift offset-based pages; advance the cursor past them.
+        nextOffset += newOnes;
+      }
       error = null;
     } catch (err) {
       if (!runs) error = errorMessage(err);
@@ -49,6 +74,32 @@
       loading = false;
       refreshing = false;
       inFlight = false;
+    }
+  }
+
+  async function loadMore() {
+    // Never overlap with a (possibly silent) refresh: both mutate nextOffset.
+    if (!runs || loadingMore || inFlight || !hasMore) return;
+    loadingMore = true;
+    loadMoreError = null;
+    const offset = nextOffset;
+    try {
+      const page = await client.listRuns({ limit: PAGE_SIZE, offset });
+      nextOffset += page.length;
+      const byId = new Map<string, Run>();
+      for (const run of runs) byId.set(run.id, run);
+      let fresh = 0;
+      for (const run of page) {
+        if (!byId.has(run.id)) fresh += 1;
+        byId.set(run.id, run);
+      }
+      runs = [...byId.values()].sort((a, b) => b.createdAt.localeCompare(a.createdAt));
+      hasMore = page.length === PAGE_SIZE && fresh > 0;
+      error = null;
+    } catch (err) {
+      loadMoreError = errorMessage(err);
+    } finally {
+      loadingMore = false;
     }
   }
 
@@ -102,10 +153,10 @@
     <div class="page-head-main">
       <span class="eyebrow"><Icon name="runs" size={13} /> Pipeline history</span>
       <h1 class="page-title">Runs</h1>
-      <p class="page-sub">Every pipeline run with live status, task progress, and recent activity.</p>
+      <p class="page-sub">Pipeline runs with live status, task progress, and recent activity — newest first, loaded in pages.</p>
     </div>
     <div class="page-actions">
-      <button type="button" class="btn btn-secondary btn-sm" onclick={() => void refresh(false)} disabled={refreshing}>
+      <button type="button" class="btn btn-secondary btn-sm" onclick={() => void refresh(false)} disabled={refreshing || loadingMore || inFlight}>
         <span class:spin={refreshing} class="refresh-icon"><Icon name="refresh" size={14} /></span>
         {refreshing ? 'Refreshing…' : 'Refresh'}
       </button>
@@ -155,9 +206,12 @@
             {#if loading && !runs}
               Loading runs…
             {:else}
-              Showing {filtered.length} of {allRuns.length} {allRuns.length === 1 ? 'run' : 'runs'}
+              Showing {filtered.length} of {allRuns.length} loaded {allRuns.length === 1 ? 'run' : 'runs'}{#if hasMore} · more available{/if}
             {/if}
           </p>
+          {#if hasMore && (filter !== 'all' || search.trim())}
+            <p class="filter-note">Filters and search apply to the {allRuns.length} loaded runs only — load more to include older runs.</p>
+          {/if}
         </div>
       </div>
 
@@ -234,6 +288,33 @@
           </table>
         </div>
       {/if}
+
+      {#if runs && allRuns.length > 0}
+        {#if loadMoreError}
+          <div class="load-more load-more-error" role="alert">
+            <span class="load-more-msg">Could not load older runs: {loadMoreError}</span>
+            <button type="button" class="btn btn-secondary btn-sm" onclick={() => void loadMore()}>Retry</button>
+          </div>
+        {/if}
+        {#if hasMore}
+          <div class="load-more">
+            <button type="button" class="btn btn-secondary btn-sm" onclick={() => void loadMore()} disabled={loadingMore || inFlight}>
+              {#if loadingMore}
+                <span class="spinner" aria-hidden="true"></span> Loading older runs…
+              {:else}
+                <Icon name="refresh" size={14} /> Load more runs
+              {/if}
+            </button>
+            <span class="load-more-hint">
+              Older runs are fetched in pages of {PAGE_SIZE} (offset pagination); {allRuns.length} loaded so far.
+            </span>
+          </div>
+        {:else if allRuns.length >= PAGE_SIZE}
+          <div class="load-more">
+            <span class="load-more-hint">No older runs left to load — {allRuns.length} loaded.</span>
+          </div>
+        {/if}
+      {/if}
     </section>
   {/if}
 </div>
@@ -305,6 +386,42 @@
     color: var(--text-primary);
     font-weight: 600;
     font-size: var(--text-sm);
+  }
+
+  .filter-note {
+    margin-top: 5px;
+    font-size: var(--text-xs);
+    line-height: 1.5;
+    color: var(--warning);
+  }
+
+  .load-more {
+    display: flex;
+    flex-direction: column;
+    align-items: center;
+    justify-content: center;
+    gap: 6px;
+    padding: 14px 16px;
+    border-top: 1px solid var(--border-subtle);
+  }
+
+  .load-more-error {
+    flex-direction: row;
+    flex-wrap: wrap;
+    gap: 10px;
+    color: var(--danger);
+    font-size: var(--text-xs);
+  }
+
+  .load-more-msg {
+    min-width: 0;
+    word-break: break-word;
+  }
+
+  .load-more-hint {
+    font-size: var(--text-xs);
+    color: var(--text-muted);
+    text-align: center;
   }
 
   @media (max-width: 680px) {

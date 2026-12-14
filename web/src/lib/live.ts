@@ -131,7 +131,7 @@ export class LiveClient implements ApiClient {
   }
 
   async listApprovals(filter: ListApprovalsFilter = {}): Promise<Approval[]> {
-    const qs = buildQuery({ status: filter.status, runId: filter.runId });
+    const qs = buildQuery({ status: filter.status, runId: filter.runId, limit: filter.limit });
     const data = await this.request<{ approvals: Approval[] }>(`/api/approvals${qs}`);
     return data.approvals ?? [];
   }
@@ -169,7 +169,7 @@ export class LiveClient implements ApiClient {
   }
 
   listAudit(query: AuditQuery = {}): Promise<{ events: AuditEvent[]; total: number }> {
-    const qs = buildQuery({ limit: query.limit, offset: query.offset });
+    const qs = buildQuery({ limit: query.limit, offset: query.offset, beforeId: query.beforeId });
     return this.request<{ events: AuditEvent[]; total: number }>(`/api/audit${qs}`);
   }
 

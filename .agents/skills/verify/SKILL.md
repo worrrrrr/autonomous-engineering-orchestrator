@@ -26,7 +26,7 @@ Run from the repository root (`D:\realwor` or a checkout). Node.js **>= 26** is 
 | `npm test` | All `node:test` suites (core scheduler/store/pipeline/audit/redact/executor, server API/auth/SSE, CLI) pass | exit `0`, all tests pass, 0 failures | 10–40 s | After changing core/server/CLI behavior; before PR |
 | `node --test tests/core/scheduler.test.ts` | DAG execution, retry/backoff, approval, cancel, budgets, lease recovery, idempotency, failure cascade (targeted) | exit `0`, all subtests pass | 5–20 s | Fast loop while editing the scheduler |
 | `npm run web:build` | Dashboard compiles with Vite 8 + Svelte 5 and emits static assets | exit `0`, `web/dist/index.html` exists | 3–15 s | After editing `web/**`, or before `npm run package` / checking static serving |
-| `npm run check` | CI gate: typecheck → tests → web build (what `.github/workflows/ci.yml` runs after `npm ci`) | exit `0` across all three stages | 30–90 s | Before saying work is complete; before PR/publish |
+| `npm run check` | CI gate: typecheck → tests → web build (what `.github/workflows/ci.yml` runs after `npm ci` on `ubuntu-latest` and `windows-latest`) | exit `0` across all three stages | 30–90 s | Before saying work is complete; before PR/publish |
 | `node src/cli.ts version` | CLI entrypoint loads natively on Node 26 | exit `0`, prints version | < 1 s | Smoke test after CLI/packaging changes |
 | `node src/cli.ts --help` | CLI command surface loads and prints usage | exit `0`, usage text on stdout | < 1 s | Smoke test after CLI changes |
 | `node examples/demo-agent.mjs plan` | Demo agent runs a valid step on Windows/PowerShell and exits 0; invalid steps exit 1 | exit `0` with `[plan] ...` lines; `node examples/demo-agent.mjs nope` exits `1` with stderr | 1–2 s | After editing examples or pipeline validation |
@@ -39,7 +39,13 @@ Run from the repository root (`D:\realwor` or a checkout). Node.js **>= 26** is 
 ## Notes and failure triage
 
 - `npm run check` is the single authoritative gate. CI (`.github/workflows/ci.yml`) runs
-  `npm ci` then `npm run check`, so local runs after `npm install` should match CI.
+  `npm ci` then `npm run check` on a matrix of `ubuntu-latest` and `windows-latest`; the Windows
+  job additionally parses `scripts/install.ps1` with the PowerShell parser. Local runs after
+  `npm install` should match CI.
+- Platform behavior to keep in mind: on Windows the default `ShellAdapter` allowlist is
+  `node,git,python,python3` and explicit `.cmd`/`.bat` commands are rejected (`npm`/`npx` are
+  `.cmd` shims); on Linux/macOS the default is `node,npm,npx,git,python,python3`. The Windows CI
+  leg covers these paths.
 - The verify skill itself does not modify files. It is read-only evidence gathering.
 - `npm run package` intentionally fails with a clear message if `web/dist/index.html` or
   `src/cli.ts` is missing; build the web app first. It excludes `node_modules`, `.git`,

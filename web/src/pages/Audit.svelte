@@ -19,6 +19,8 @@
   let loading = $state(true);
   let loadingMore = $state(false);
   let error = $state<string | null>(null);
+  let loadMoreError = $state<string | null>(null);
+  let exhausted = $state(false);
   let forbidden = $state(false);
   let refreshing = $state(false);
   let verifying = $state(false);
@@ -32,28 +34,43 @@
   let loadSeq = 0;
 
   async function load(reset: boolean, silent = false) {
+    const current = events ?? [];
+    const beforeId = reset ? undefined : current.length > 0 ? current[current.length - 1]!.id : undefined;
+    if (!reset && (loadingMore || exhausted || beforeId === undefined)) return;
     const seq = ++loadSeq;
-    if (!reset) loadingMore = true;
-    else if (!silent) refreshing = true;
+    if (!reset) {
+      loadingMore = true;
+      loadMoreError = null;
+    } else {
+      loadingMore = false;
+      if (!silent) refreshing = true;
+    }
     try {
-      const res = await client.listAudit({
-        limit: PAGE_SIZE,
-        offset: reset ? 0 : (events?.length ?? 0),
-      });
+      const res = await client.listAudit(reset ? { limit: PAGE_SIZE } : { limit: PAGE_SIZE, beforeId });
       if (stopped || seq !== loadSeq) return;
-      events = reset ? res.events : [...(events ?? []), ...res.events];
+      if (reset) {
+        events = res.events;
+        exhausted = res.events.length < PAGE_SIZE;
+        expandedId = null;
+        verifyResult = null;
+        verifyError = null;
+        loadMoreError = null;
+      } else {
+        const seen = new Set(current.map((event) => event.id));
+        const fresh = res.events.filter((event) => !seen.has(event.id));
+        if (res.events.length < PAGE_SIZE || fresh.length === 0) exhausted = true;
+        events = [...current, ...fresh].sort((a, b) => b.id - a.id);
+      }
       total = res.total;
       error = null;
       forbidden = false;
-      if (reset) {
-        verifyResult = null;
-        verifyError = null;
-      }
     } catch (err) {
       if (stopped || seq !== loadSeq) return;
       if (reset) {
         error = errorMessage(err);
         forbidden = err instanceof ApiError && (err.status === 403 || err.status === 401);
+      } else {
+        loadMoreError = errorMessage(err);
       }
     } finally {
       if (seq === loadSeq) {
@@ -112,7 +129,8 @@
   }
 
   const list = $derived(events ?? []);
-  const hasMore = $derived(events !== null && list.length < total);
+  const hasMore = $derived(events !== null && list.length > 0 && !exhausted && list.length < total);
+  const olderRemaining = $derived(Math.max(0, total - list.length));
 </script>
 
 <div class="page">
@@ -197,7 +215,7 @@
             {#if loading && !events}
               Loading events…
             {:else}
-              {list.length} of {total} {total === 1 ? 'event' : 'events'} shown · newest first
+              Showing {list.length} of {total} {total === 1 ? 'event' : 'events'} · newest first
             {/if}
           </p>
         </div>
@@ -329,15 +347,27 @@
           </table>
         </div>
 
+        {#if loadMoreError}
+          <div class="load-more load-more-error" role="alert">
+            <span class="load-more-msg">Could not load older events: {loadMoreError}</span>
+            <button type="button" class="btn btn-secondary btn-sm" onclick={() => void load(false, false)}>Retry</button>
+          </div>
+        {/if}
+
         {#if hasMore}
           <div class="load-more">
             <button type="button" class="btn btn-secondary btn-sm" onclick={() => void load(false, false)} disabled={loadingMore}>
               {#if loadingMore}
                 <span class="spinner" aria-hidden="true"></span> Loading…
               {:else}
-                Load more ({total - list.length} remaining)
+                Load more ({olderRemaining} older {olderRemaining === 1 ? 'event' : 'events'})
               {/if}
             </button>
+            <span class="load-more-hint">Cursor-paginated by event id · newest first</span>
+          </div>
+        {:else if exhausted && list.length > 0 && list.length < total}
+          <div class="load-more">
+            <span class="load-more-hint">Reached the oldest loaded event — refresh to fetch newer events.</span>
           </div>
         {/if}
       {/if}
@@ -508,9 +538,31 @@
 
   .load-more {
     display: flex;
+    flex-direction: column;
+    align-items: center;
     justify-content: center;
+    gap: 6px;
     padding: 14px 16px;
     border-top: 1px solid var(--border-subtle);
+  }
+
+  .load-more-error {
+    flex-direction: row;
+    flex-wrap: wrap;
+    gap: 10px;
+    color: var(--danger);
+    font-size: var(--text-xs);
+  }
+
+  .load-more-msg {
+    min-width: 0;
+    word-break: break-word;
+  }
+
+  .load-more-hint {
+    font-size: var(--text-xs);
+    color: var(--text-muted);
+    text-align: center;
   }
 
   @media (max-width: 820px) {

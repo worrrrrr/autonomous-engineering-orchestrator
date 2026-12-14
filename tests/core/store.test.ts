@@ -297,6 +297,140 @@ test('approvals round-trip, unique per task, filter and sort newest first', () =
   }
 });
 
+test('listApprovals caps at 1000 (default 100); run helpers list and bulk-cancel all pending', () => {
+  const { dir, dbPath } = tempDb();
+  const store = new Store(dbPath);
+  try {
+    const count = 520;
+    const tasks: Task[] = [];
+    for (let i = 0; i < count; i += 1) {
+      tasks.push(makeTask('r1', `t${i}`, `task-${i}`));
+    }
+    const run = makeRun('r1');
+    store.createRunWithTasks(run, tasks);
+    store.transaction(() => {
+      for (let i = 0; i < count; i += 1) {
+        store.insertApproval({
+          id: `ap${i}`,
+          runId: 'r1',
+          taskId: `t${i}`,
+          taskKey: `task-${i}`,
+          reason: `Task "task-${i}" requires approval before execution`,
+          status: 'pending',
+          requestedAt: new Date(Date.UTC(2026, 0, 1, 0, 0, i)).toISOString(),
+          decidedAt: null,
+          decidedBy: null,
+          note: null,
+        });
+      }
+    });
+    store.createRunWithTasks(makeRun('r2'), [makeTask('r2', 't-other', 'other')]);
+    store.insertApproval({
+      id: 'ap-other',
+      runId: 'r2',
+      taskId: 't-other',
+      taskKey: 'other',
+      reason: 'Task "other" requires approval before execution',
+      status: 'pending',
+      requestedAt: '2026-01-02T00:00:00.000Z',
+      decidedAt: null,
+      decidedBy: null,
+      note: null,
+    });
+
+    assert.equal(store.listApprovals({ runId: 'r1' }).length, 100);
+    assert.equal(store.listApprovals({ runId: 'r1', limit: 1000 }).length, 520);
+    assert.equal(store.listApprovals({ runId: 'r1', limit: 5000 }).length, 520);
+    assert.equal(store.listApprovals({ runId: 'r1', limit: 1000 })[0]?.id, 'ap519');
+
+    const allForRun = store.listApprovalsForRun('r1');
+    assert.equal(allForRun.length, 520);
+    assert.equal(allForRun[0]?.id, 'ap519');
+    assert.equal(allForRun[519]?.id, 'ap0');
+    assert.ok(allForRun.every((a) => a.status === 'pending'));
+
+    const cancelled = store.cancelPendingApprovalsForRun('r1', {
+      at: '2026-02-01T00:00:00.000Z',
+      by: 'operator:bulk',
+      note: 'Run cancelled',
+    });
+    assert.equal(cancelled, 520);
+    const afterCancel = store.listApprovalsForRun('r1');
+    assert.equal(afterCancel.length, 520);
+    assert.ok(
+      afterCancel.every(
+        (a) =>
+          a.status === 'cancelled' &&
+          a.decidedAt === '2026-02-01T00:00:00.000Z' &&
+          a.decidedBy === 'operator:bulk' &&
+          a.note === 'Run cancelled',
+      ),
+    );
+    assert.equal(store.listApprovals({ runId: 'r1', status: 'pending', limit: 1000 }).length, 0);
+    assert.equal(store.cancelPendingApprovalsForRun('r1'), 0);
+
+    // Other run untouched; default opts work.
+    assert.equal(store.listApprovals({ runId: 'r2', status: 'pending' }).length, 1);
+    assert.equal(store.cancelPendingApprovalsForRun('r2'), 1);
+    const other = store.getApproval('ap-other');
+    assert.equal(other?.status, 'cancelled');
+    assert.equal(other?.decidedBy, 'system');
+    assert.ok(other?.decidedAt);
+  } finally {
+    store.close();
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('listAudit supports beforeId cursor pagination and countAudit keeps total', () => {
+  const store = new Store(':memory:');
+  try {
+    store.createRunWithTasks(makeRun('r1'), []);
+    for (let i = 0; i < 12; i += 1) {
+      store.appendAudit({
+        actor: 'a',
+        action: 'test.event',
+        entityType: 'run',
+        entityId: 'r1',
+        detail: { i },
+      });
+    }
+    assert.equal(store.countAudit(), 12);
+    const page1 = store.listAudit({ limit: 5 });
+    assert.deepEqual(
+      page1.map((a) => a.id),
+      [12, 11, 10, 9, 8],
+    );
+    const lastId = page1[page1.length - 1]?.id;
+    assert.equal(typeof lastId, 'number');
+    const page2 = store.listAudit({ limit: 5, beforeId: lastId });
+    assert.deepEqual(
+      page2.map((a) => a.id),
+      [7, 6, 5, 4, 3],
+    );
+    const page3 = store.listAudit({ limit: 5, beforeId: 3 });
+    assert.deepEqual(
+      page3.map((a) => a.id),
+      [2, 1],
+    );
+    assert.deepEqual(
+      store.listAudit({ limit: 5, beforeId: 8, offset: 2 }).map((a) => a.id),
+      [5, 4, 3, 2, 1],
+    );
+    assert.equal(store.listAudit({ beforeId: 1 }).length, 0);
+    // New events appended after page1 do not shift cursor pages.
+    store.appendAudit({ actor: 'a', action: 'test.event', entityType: 'run', entityId: 'r1' });
+    assert.equal(store.countAudit(), 13);
+    assert.deepEqual(
+      store.listAudit({ limit: 5, beforeId: lastId }).map((a) => a.id),
+      [7, 6, 5, 4, 3],
+    );
+    assert.equal(store.verifyAudit().valid, true);
+  } finally {
+    store.close();
+  }
+});
+
 test('events: append, list afterSeq/limit, redaction, subscribe and onEvent isolation', () => {
   const { dir, dbPath } = tempDb();
   const received: RunEvent[] = [];

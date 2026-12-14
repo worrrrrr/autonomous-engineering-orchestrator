@@ -63,12 +63,17 @@ pull request containing exploit details.
   auto-generated bootstrap admin key is written once in plaintext to `data/admin.key`.
   `AEO_API_KEYS` supplies plaintext keys from the environment only. Roles: viewer, operator,
   admin; audit endpoints are admin-only.
-- **Execution:** `ShellAdapter` spawns without a shell, enforces a binary allowlist, confines
-  `cwd` to `AEO_WORKSPACE_ROOT`, strips `AEO_.*(KEY|TOKEN|SECRET)` from task env, caps output
-  at 64 KiB per stream and kills process trees on timeout/cancel. It does **not** sandbox the
-  process — use a container, VM or low-privilege user for untrusted pipelines.
-- **Audit:** events are SHA-256 hash-chained (`prevHash` + stable JSON of the entry); verify
-  with `aeo audit --verify` or `GET /api/audit/verify`.
+- **Execution:** `ShellAdapter` spawns without a shell, enforces a platform-specific binary
+  allowlist (Windows: `node,git,python,python3`; Linux/macOS adds `npm,npx`; explicit
+  `.cmd`/`.bat` commands are rejected on Windows), confines `cwd` to `AEO_WORKSPACE_ROOT`,
+  strips `AEO_.*(KEY|TOKEN|SECRET)` from task env, caps output at 64 KiB per stream and kills
+  process trees on timeout/cancel. It does **not** sandbox the process — use a container, VM or
+  low-privilege user for untrusted pipelines.
+- **Audit:** run lifecycle events (`run.created`, `run.completed`, `run.cancelled`) and approval
+  decisions (`approval.approved`, `approval.rejected`) are SHA-256 hash-chained (`prevHash` +
+  stable JSON of the entry); task progress is stored as run events, not audit rows. Verify with
+  `aeo audit --verify` or `GET /api/audit/verify`; `GET /api/audit` returns an exact `total` and
+  supports `beforeId` cursor pagination (limit max 1000).
 - **HTTP:** 1 MiB JSON body limit, per-key/IP rate limit (default 240/min), strict CSP and
   security headers, path-safe static serving, CORS disabled unless `AEO_CORS_ORIGIN` is set.
   Bind to loopback (`AEO_HOST=127.0.0.1`) by default and put a TLS reverse proxy in front of

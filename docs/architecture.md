@@ -20,9 +20,11 @@ guarantees, and where the trade-offs are. The frozen interface contract is
    `"."`, cannot be absolute, and is resolved and verified to stay inside the workspace root
    before spawn (`validatePipeline` and `resolveWorkspaceDir`).
 5. **No shell.** `ShellAdapter` always spawns an executable plus an argument array with
-   `shell: false`. The executable basename must be in the allowlist (default `node`, `npm`,
-   `npx`, `git`, `python`, `python3`; `.exe`/`.cmd` suffixes are stripped before comparison on
-   Windows).
+   `shell: false`. The executable basename must be in the allowlist. The default is
+   platform-specific: `node`, `git`, `python`, `python3` on Windows, and `node`, `npm`, `npx`,
+   `git`, `python`, `python3` on Linux/macOS. On Windows, explicit `.cmd`/`.bat` commands are
+   rejected with a `ValidationError` because they require a shell (use a real `.exe` or
+   `node script.js`); the `.exe` suffix is stripped before comparison.
 6. **Terminal states are final.** `succeeded`, `failed` and `cancelled` runs/tasks never move
    back. Late adapter results after cancellation or failure cannot flip a cancelled task/run.
 7. **Bounded work.** `maxAttempts` is `1..10`, per-run concurrency `1..32` (default 2), global
@@ -100,7 +102,9 @@ fails the task and run and cascades cancellation; run cancel cancels pending app
 ### Attempt
 
 `running → succeeded | failed | timed_out | cancelled | lease_expired`. Each execution creates
-one attempt row with `attemptNo` equal to the incremented task attempt counter.
+one attempt row with a unique `attemptNo` per task. Normal retries use the incremented task
+attempt counter; graceful-stop requeues allocate the next attempt number from
+`MAX(attempt_no) + 1` so interrupted attempt rows never collide with later claims.
 
 ## 4. Durable scheduler
 
@@ -111,7 +115,11 @@ one attempt row with `attemptNo` equal to the incremented task attempt counter.
 - **Polling loop.** `start()` runs a non-overlapping `tick()` loop every `pollMs` (default
   100 ms). `tick()` is guarded by an internal lock and is safe to call concurrently or directly
   from tests. `stop()` stops the loop, aborts running child tasks and waits for them to settle
-  without wiping state.
+  without wiping state. Gracefully stopped running tasks are requeued as `pending` **without
+  consuming an attempt budget** (the interrupted attempt row stays `cancelled`, and the task
+  attempt counter is restored), so they resume on the next start or tick. Because attempt row
+  numbers are allocated uniquely (`MAX(attempt_no) + 1`), the requeued claim cannot hit the
+  `UNIQUE(task_id, attempt_no)` constraint.
 - **Tick phases.** (1) recover expired leases, (2) enforce duration and budget deadlines,
   (3) dispatch ready tasks up to per-run and global concurrency.
 - **Atomic claim.** A task is claimed `pending → running` atomically, its attempt row is created
@@ -121,17 +129,24 @@ one attempt row with `attemptNo` equal to the incremented task attempt counter.
 - **Lease recovery.** Any orchestrator tick (including a second process on the same DB file)
   reclaims a `running` task whose lease expired: the attempt becomes `lease_expired`, worker and
   lease are cleared, and the task is requeued with backoff if attempts remain, otherwise it and
-  the run fail with cascade. This is the crash-recovery mechanism.
+  the run fail with cascade. This is the crash-recovery mechanism. If the run's total attempts
+  have already reached `maxTaskAttempts`, the run fails immediately with a budget error instead of
+  waiting for the backoff timer.
 - **Retry and backoff.** A failed attempt with remaining attempts moves the task back to
-  `pending` with `nextRunAt` in the future and emits `task.retrying`. Exhausted attempts fail
-  the task, fail the run with an error, cascade-cancel pending/waiting tasks (and their pending
-  approvals), and abort other running tasks of that run (marked cancelled when they settle).
+  `pending` with `nextRunAt` in the future and emits `task.retrying`. When total attempts across
+  the run reach `maxTaskAttempts`, the run fails immediately with a budget error as soon as the
+  attempt completes (or a lease is recovered) — it does not wait for the backoff timer.
+  Exhausted task attempts fail the task, fail the run with an error, cascade-cancel pending and
+  waiting tasks (and all their pending approvals, with no page-size cap), and abort other running
+  tasks of that run (marked cancelled when they settle).
 - **Dependency cascade.** If a dependency ends `failed` or `cancelled` while the run is active,
   dependents are transitively cancelled.
-- **Budgets.** Before dispatch, total attempts across the run reaching `maxTaskAttempts` or
-  elapsed wall clock exceeding `maxDurationMs` fails the run with a budget error and cleans up
-  running tasks. After each attempt the cumulative `costUsd` is summed; reaching `maxCostUsd`
-  (when set) fails the run. Budget values are optional.
+- **Budgets.** `maxTaskAttempts` is enforced immediately when an attempt completes or a lease is
+  recovered (as well as before dispatch): once total attempts across the run reach the limit, the
+  run fails with a budget error and running tasks are cleaned up. Elapsed wall clock exceeding
+  `maxDurationMs` fails the run at the next budget check and aborts running tasks. After each
+  attempt the cumulative `costUsd` is summed; reaching `maxCostUsd` (when set) fails the run.
+  Budget values are optional.
 - **Approvals.** Before the first attempt of an `approvalRequired` task, it moves to
   `waiting_approval`, one pending approval row is created (reason `Task "<key>" requires
   approval before execution`), `approval.requested` and `task.waiting_approval` events are
@@ -139,17 +154,18 @@ one attempt row with `attemptNo` equal to the incremented task attempt counter.
   `pending` with `approvedAt`, audits `approval.approved`, emits `approval.decided` plus a task
   queued event (`task.queued`), and the next tick (or an immediate kick) runs it. Reject sets
   the approval `rejected`, fails the task (`Approval rejected`) and run, and cancels remaining
-  tasks and approvals.
-- **Cancellation.** Cancels non-terminal runs: pending and waiting tasks and pending approvals
-  become cancelled, running attempts are aborted and their tasks become cancelled when they
+  tasks and all pending approvals.
+- **Cancellation.** Cancels non-terminal runs: pending and waiting tasks and **all** pending
+  approvals become cancelled (batch SQL updates, so runs with more than 500 pending approvals are
+  fully cleaned up), running attempts are aborted and their tasks become cancelled when they
   settle. Audit `run.cancelled` and event `run.cancelled` are written; finished time is set.
   Terminal runs reject cancel with `ConflictError`.
 - **Idempotency.** Run creation uses `crypto.randomUUID()` ids. `createRunWithTasks` checks for
   an existing run with the same `idempotencyKey` in the same transaction and returns it with
   `created: false`; the API responds `200 { run, replayed: true }` instead of re-emitting
   `run.created` or audit.
-- **Events.** Every state change appends a `RunEvent` with a per-run monotonically increasing
-  `seq`, delivered to store listeners (listener exceptions are swallowed). Event types:
+- **Events.** Scheduler state transitions append a `RunEvent` with a per-run monotonically
+  increasing `seq`, delivered to store listeners (listener exceptions are swallowed). Event types:
   `run.created`, `run.status`, `run.completed`, `run.cancelled`, `task.started`,
   `task.succeeded`, `task.failed`, `task.retrying`, `task.cancelled`, `task.waiting_approval`,
   `approval.requested`, `approval.decided`, plus `task.queued` after approval.
@@ -157,6 +173,10 @@ one attempt row with `attemptNo` equal to the incremented task attempt counter.
 ## 5. Execution boundary (`ShellAdapter`)
 
 - Validates the binary basename against `allowedBinaries`; rejects with a clear error otherwise.
+  Platform defaults: Windows `node`, `git`, `python`, `python3`; Linux/macOS `node`, `npm`,
+  `npx`, `git`, `python`, `python3` (`npm`/`npx` are `.cmd` shims on Windows that cannot be
+  spawned with `shell: false`). On Windows, explicit `.cmd`/`.bat` commands are rejected with a
+  `ValidationError`; use a real `.exe` or `node script.js`.
 - Builds the child environment from a safe base list plus task `env`, dropping keys matching
   `/^AEO_.*(KEY|TOKEN|SECRET)/i`.
 - Spawns with `cwd` resolved under the workspace root, no shell, `windowsHide: true`.
@@ -174,11 +194,20 @@ one attempt row with `attemptNo` equal to the incremented task attempt counter.
 - Auth: keys live in `<dataDir>/api-keys.json` as SHA-256 hashes; if no admin key exists one is
   generated and its plaintext is written to `<dataDir>/admin.key`. `AEO_API_KEYS` JSON can
   override for tests/ops. `verifyApiKey` compares hashes safely. Role checks: viewer reads
-  `/api/*` except audit; operator adds create/cancel/approve/reject; admin adds audit. `/metrics`
-  needs any valid key; `/healthz`, `/readyz`, static files and `GET /` are public. SSE
-  authenticates via `Authorization: Bearer` or `?token=`.
+  `/api/*` with GET and HEAD (audit is admin-only); operator adds create/cancel/approve/reject;
+  admin adds audit. HEAD is supported on API GET routes with the same authentication and role
+  rules (status/headers only, no body). `/metrics` needs any valid key; `/healthz`, `/readyz`,
+  static files and `GET /` are public. `/readyz` returns `503 { "status": "not_ready" }` when the
+  DB check fails. SSE authenticates via `Authorization: Bearer` or `?token=`.
+- Pagination and limits: `/api/runs` `limit` 1..500 (default 50, `offset`); run events `limit`
+  1..2000 (default 500, `after`); `/api/approvals` `limit` 1..1000 (default 100; larger values
+  are clamped to 1000); run detail returns all approvals for the run; `/api/audit` `limit`
+  1..1000 (default 100; larger values are clamped to 1000) with `offset` or a `beforeId`
+  cursor (`id < beforeId`, newest first), and `total` is an exact `COUNT(*)` of all audit rows
+  (not capped by the page size). The CLI `aeo approvals` explicitly requests `limit=1000`.
 - HTTP hardening: 1 MiB JSON limit (`413`), fixed-window rate limit per key or IP (`429` with
-  `Retry-After`, `AEO_RATE_LIMIT_PER_MIN=0` disables), `X-Request-Id` echo, security headers and
+  `Retry-After`, `AEO_RATE_LIMIT_PER_MIN=0` disables) on `/api/*` and `/metrics` (health,
+  readiness and static assets are exempt), `X-Request-Id` echo, security headers and
   CSP on HTML, opt-in single-origin CORS via `AEO_CORS_ORIGIN`, safe static path resolution with
   SPA fallback to `index.html`, structured JSON logs redacted through `core/redact`.
 - Metrics text: `aeo_runs_by_status{status}`, `aeo_tasks_by_status{status}`,
@@ -196,15 +225,16 @@ one attempt row with `attemptNo` equal to the incremented task attempt counter.
 | Task hangs | Per-attempt `timeoutMs` | Abort + kill tree, attempt `timed_out`, retry if attempts remain |
 | Task exits non-zero or adapter throws | Adapter result/error | Attempt `failed`, retry with exponential backoff, else fail task/run and cascade |
 | Dependency fails | Task status query during tick | Dependents transitively cancelled; failing task fails run |
-| Run overruns time or attempts | Budget check in tick / after attempt | Run fails with budget error; running tasks aborted and cancelled |
+| Run overruns time or attempts | Budget check in tick, on attempt completion and on lease recovery | Run fails immediately with budget error (no wait for backoff); running tasks aborted and cancelled |
 | Cost overrun | Sum of attempt `costUsd` vs `maxCostUsd` | Run fails with budget error once cumulative cost reaches the cap |
-| Operator cancels | `cancelRun` | Pending/waiting tasks + approvals cancelled, running processes aborted; late results ignored |
+| Operator cancels | `cancelRun` | Pending/waiting tasks + all pending approvals cancelled (even >500), running processes aborted; late results ignored |
+| Graceful stop (`SIGINT`/`SIGTERM`) | `Orchestrator.stop()` | Running tasks aborted and requeued `pending` without consuming an attempt; interrupted attempt rows stay `cancelled` with unique numbers; they resume on next start/tick |
 | Approval rejected | `reject` | Task `failed` (`Approval rejected`), run `failed`, cascade cancel |
 | Stuck approval | Run stays `waiting_approval`, approval `pending` | Operator approves/rejects or cancels the run; persists across restarts |
 | Duplicate submit (network retry) | `Idempotency-Key` matches existing run | Returns existing run with `replayed: true`, no duplicate events/audit |
 | DB unavailable / corrupt path | `GET /readyz` DB check fails | `503`; operator inspects `AEO_DATA_DIR` permissions/disk |
 | Audit tampered or truncated | `verifyAuditChain`/`verifyAudit` | Reports `valid: false` with failing event id in `brokenAt` and a reason |
-| Forbidden binary / escaping cwd | `ShellAdapter` / `validatePipeline` | Rejected with `ValidationError`/clear error; attempt/task fails |
+| Forbidden binary, Windows `.cmd`/`.bat` command, or escaping cwd | `ShellAdapter` / `validatePipeline` | Rejected with `ValidationError`/clear error (use a real `.exe` or `node script.js` on Windows); attempt/task fails |
 
 ## 8. Audit chain
 
@@ -212,8 +242,14 @@ one attempt row with `attemptNo` equal to the incremented task attempt counter.
 compute `hash = SHA-256(prevHash + "\n" + stableStringify(entry))` over `{ts, actor, action,
 entityType, entityId, detail}` with sorted object keys, and insert. `verifyAudit` loads events in
 ascending order and checks hash linkage and recomputation; the failing event's `id` is returned
-as `brokenAt`. Actor convention: API `key:<id> (<name>)`, CLI `cli:<function>`, scheduler
-`system`.
+as `brokenAt`.
+
+Audited actions are run lifecycle and approval decisions: `run.created`, `run.cancelled`,
+`approval.approved`, `approval.rejected`, and `run.completed` (detail includes `status:
+"succeeded"` or `"failed"`). Task transitions, retries, events and other progress are emitted as
+`RunEvent`s and are not part of the audit chain. Actor convention: API clients (and the CLI,
+which mutates through the API) `key:<id> (<name>)`; scheduler `system`. Local key-management
+commands (`aeo keys ...`) modify `api-keys.json` only and do not append to the audit chain.
 
 ## 9. Trade-offs
 
@@ -228,9 +264,11 @@ as `brokenAt`. Actor convention: API `key:<id> (<name>)`, CLI `cli:<function>`, 
 - **Polling (`pollMs` 100 ms) instead of an external queue.** Simple and testable; adds minor
   latency and constant light DB polling. SSE gives clients push-style updates.
 - **ShellAdapter allowlist without an OS sandbox.** Strong protection against accidental
-  command injection (no shell, fixed env, workspace cwd) but an allowed binary still executes
-  arbitrary code with the server user's OS privileges. Isolation of untrusted pipelines is the
-  operator's responsibility (container/VM/low-privilege user).
+  command injection (no shell, fixed env, workspace cwd). The default allowlist is
+  platform-specific: Windows omits `npm`/`npx` and rejects explicit `.cmd`/`.bat` commands because
+  they require a shell, while Linux/macOS can spawn them directly. An allowed binary still
+  executes arbitrary code with the server user's OS privileges. Isolation of untrusted pipelines
+  is the operator's responsibility (container/VM/low-privilege user).
 - **SPA + demo mode.** One static bundle works both served by the server (live API + SSE) and
   on GitHub Pages (in-browser mock, no network). Demo mode shares UI code but is clearly
   labelled and not a backend.

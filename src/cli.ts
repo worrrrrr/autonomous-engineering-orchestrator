@@ -553,8 +553,14 @@ async function cmdApprovals(flags: Record<string, string | boolean>): Promise<nu
   const dataDir = resolveDataDir(flags);
   const ctx: ClientContext = { serverUrl: resolveServerUrl(flags), token: resolveToken(flags, dataDir) };
   const status = flagString(flags, 'status');
-  const query = status ? `?status=${encodeURIComponent(status)}` : '';
-  const data = await apiRequest<{ approvals: Approval[] }>(ctx, 'GET', `/api/approvals${query}`);
+  const params = new URLSearchParams();
+  if (status) params.set('status', status);
+  params.set('limit', '1000');
+  const data = await apiRequest<{ approvals: Approval[] }>(
+    ctx,
+    'GET',
+    `/api/approvals?${params.toString()}`,
+  );
   if (!data.approvals.length) {
     out('No approvals.\n');
     return 0;

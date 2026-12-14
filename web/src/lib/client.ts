@@ -29,11 +29,15 @@ export interface ListRunsFilter {
 export interface ListApprovalsFilter {
   status?: ApprovalStatus;
   runId?: string;
+  /** Maximum rows (server clamps to 1000; server default is 50). */
+  limit?: number;
 }
 
 export interface AuditQuery {
   limit?: number;
   offset?: number;
+  /** Cursor: return audit rows with id < beforeId, newest first. */
+  beforeId?: number;
 }
 
 export interface ApiClient {

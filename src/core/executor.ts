@@ -4,14 +4,14 @@ import { spawn, type ChildProcess } from 'node:child_process';
 import { ValidationError } from './errors.ts';
 import type { TaskExecutionContext, TaskResult, WorkerAdapter } from '../shared/types.ts';
 
-export const DEFAULT_ALLOWED_BINARIES: readonly string[] = [
-  'node',
-  'npm',
-  'npx',
-  'git',
-  'python',
-  'python3',
-];
+// On Windows `npm`/`npx` are .cmd shims which cannot be spawned with
+// shell:false; keep them out of the Windows default allowlist. POSIX can
+// execute them directly via shebang.
+export const DEFAULT_ALLOWED_BINARIES: readonly string[] = Object.freeze(
+  process.platform === 'win32'
+    ? ['node', 'git', 'python', 'python3']
+    : ['node', 'npm', 'npx', 'git', 'python', 'python3'],
+);
 
 const SAFE_ENV_KEYS: readonly string[] = [
   'PATH',
@@ -136,10 +136,21 @@ export function resolveWorkspaceDir(workspaceRoot: string, cwd: string = '.'): s
   return candidate;
 }
 
-function strippedBinaryName(name: string): string {
+function rawBinaryBasename(name: string): string {
   const segments = name.split(/[\\/]/);
-  const base = segments[segments.length - 1] ?? name;
-  return base.toLowerCase().replace(/\.(exe|cmd)$/i, '');
+  return segments[segments.length - 1] ?? name;
+}
+
+function strippedBinaryName(name: string): string {
+  return rawBinaryBasename(name.trim())
+    .toLowerCase()
+    .replace(/\.(exe|cmd)$/i, '');
+}
+
+/** Windows .cmd/.bat batch shims require cmd.exe and cannot be spawned shell:false. */
+function isWindowsBatchShim(command: string): boolean {
+  if (process.platform !== 'win32') return false;
+  return /\.(cmd|bat)$/i.test(rawBinaryBasename(command.trim()));
 }
 
 interface Capture {
@@ -261,6 +272,16 @@ export class ShellAdapter implements WorkerAdapter {
       const args = Array.isArray(context.task.command.args)
         ? context.task.command.args.map((arg) => String(arg))
         : [];
+
+      if (isWindowsBatchShim(command)) {
+        reject(
+          new ValidationError(
+            `Command "${command}" is a Windows batch shim (.cmd/.bat) and cannot be spawned without a shell; use a real .exe or invoke "node" with the script path`,
+            { command },
+          ),
+        );
+        return;
+      }
 
       if (!this.isAllowed(command)) {
         reject(

@@ -32,9 +32,11 @@ aeo serve
 ### Stop
 
 Press `Ctrl+C` (or send `SIGINT`/`SIGTERM`). Shutdown is graceful: the scheduler stops its
-polling loop, aborts running child tasks, waits for them to settle and closes the server. On
-the next start, interrupted tasks are recovered through lease expiry (or immediately if
-`leaseExpiresAt` has passed). Persisted state is **not** wiped on stop.
+polling loop, aborts running child tasks, waits for them to settle and closes the server.
+Interrupted running tasks are requeued as `pending` **without consuming an attempt budget**
+(their interrupted attempt rows stay `cancelled` with unique attempt numbers), so they resume on
+the next start/tick. Tasks interrupted by a hard crash recover through lease expiry (or
+immediately if `leaseExpiresAt` has already passed). Persisted state is **not** wiped on stop.
 
 To run detached, redirect stdout/stderr to log files with your process supervisor of choice
 (systemd, NSSM, Task Scheduler, etc.); AEO does not daemonize itself.
@@ -54,7 +56,7 @@ To run detached, redirect stdout/stderr to log files with your process superviso
 | Check | Command | Healthy result |
 |---|---|---|
 | Liveness | `curl -s http://127.0.0.1:8787/healthz` | `200 {"status":"ok"}` |
-| Readiness | `curl -s -i http://127.0.0.1:8787/readyz` | `200 {"status":"ready"}`; `503` if the DB check fails |
+| Readiness | `curl -s -i http://127.0.0.1:8787/readyz` | `200 {"status":"ready"}`; `503 {"status":"not_ready"}` if the DB check fails |
 | Metrics | `curl -s -H "Authorization: Bearer $(cat data/admin.key)" http://127.0.0.1:8787/metrics` | Prometheus text |
 | Version | `aeo version` / `node src/cli.ts version` | version line |
 
@@ -80,9 +82,10 @@ node src/cli.ts keys create --role viewer --name dashboard-readonly
 node src/cli.ts keys revoke <key-id>
 ```
 
-- `data/api-keys.json` stores metadata and SHA-256 hashes only. The plaintext key is shown when
-  created — store it in your secret manager immediately. `data/admin.key` holds the plaintext
-  of the auto-generated bootstrap admin key; restrict its file permissions.
+- `data/api-keys.json` stores metadata and SHA-256 hashes only. `aeo keys create` intentionally
+  prints the new plaintext key **once** — store it in your secret manager immediately. Existing
+  tokens are never printed by the CLI or logs. `data/admin.key` holds the plaintext of the
+  auto-generated bootstrap admin key; restrict its file permissions.
 - **Rotation:** create a replacement key (`keys create --role admin --name admin-2`), deploy it
   to clients, verify it works (`GET /api/me`), then `keys revoke <old-id>`. For the bootstrap
   admin key, update any scripts reading `data/admin.key` to use the new key (or `AEO_TOKEN`).
@@ -139,6 +142,10 @@ checking `/healthz`, `/api/runs`, and `aeo audit --verify`.
   lease expires, the next tick (after restart, or another orchestrator instance on the same DB
   file) marks the attempt `lease_expired`, clears worker/lease, and either requeues the task
   with backoff (if attempts remain) or fails the task and run with cascade cancellation.
+- `maxTaskAttempts` is enforced immediately when an attempt finishes or a lease is recovered:
+  once the run's total attempts reach the budget, the run fails right away instead of waiting
+  for the retry backoff. Tasks requeued by a graceful stop do not consume an attempt budget and
+  keep unique attempt numbers.
 - On restart, no manual step is needed: pending and due retrying tasks resume automatically;
   `waiting_approval` tasks keep their pending approvals; terminal runs stay terminal.
 - If a run appears stuck in `running` with no child processes, wait at least `AEO_LEASE_MS`
@@ -161,8 +168,9 @@ node src/cli.ts reject <approval-id> --note "changes requested"
 - Approving moves the task back to `pending` (`approvedAt` set) and the scheduler runs it on the
   next tick.
 - Rejecting fails the task (`Approval rejected`) and the run, and cancels remaining tasks.
-- To abandon a waiting run, cancel it: `aeo cancel <run-id>` — pending/waiting tasks and pending
-  approvals become `cancelled`.
+- To abandon a waiting run, cancel it: `aeo cancel <run-id>` — pending/waiting tasks and **all**
+  pending approvals become `cancelled` (batch update, even when a run has more than 500 pending
+  approvals). Rejecting or failing a run likewise cancels all remaining pending approvals.
 - If `approve` returns a conflict, the approval was already decided/cancelled; refresh with
   `aeo approvals --status approved` (or inspect the run).
 - Approvals persist across restarts; there is no auto-timeout for approvals (use run budgets if
@@ -175,6 +183,13 @@ node src/cli.ts audit --verify            # or: GET /api/audit/verify with an ad
 node src/cli.ts audit                     # recent audit events (newest first)
 node src/cli.ts audit --json
 ```
+
+Audited actions are run lifecycle and approval decisions: `run.created`, `run.completed`
+(`status: "succeeded"` or `"failed"`), `run.cancelled`, `approval.approved` and
+`approval.rejected`. Task transitions/retries are separate run events, not audit rows. For long
+audit histories, page newest-first with `GET /api/audit?beforeId=<id>&limit=<n>` (`limit` max
+1000; events with `id < beforeId`); `total` is the exact number of audit rows and `offset` is
+also accepted.
 
 Result shape: `{ valid, count, brokenAt?, reason? }`. On failure, `brokenAt` is the `id` of the
 first event whose linkage/recomputed hash does not match. Actions:
@@ -191,7 +206,8 @@ first event whose linkage/recomputed hash does not match. Actions:
 | `EADDRINUSE` / port already in use on start | Another process (or old AEO) is listening on 8787 | Stop the other process (`Get-NetTCPConnection -LocalPort 8787` / `lsof -i :8787`), or start with `--port 8788` / `AEO_PORT=8788` |
 | Syntax/runtime errors on start, `node:sqlite` missing | Node.js older than 26 | `node --version` must be `v26.x` or newer; install Node 26+ (nvm/installer) and retry |
 | Dashboard shows 404/blank page or API root is JSON 404 | `web/dist` not built | Run `npm run web:build`, or set `AEO_WEB_DIR` to a built dashboard directory (default resolves `web/dist` relative to the package root, not cwd) |
-| Task fails with "not allowed" / policy denied binary | Executable not in `AEO_ALLOWED_BINARIES` | Confirm the intended binary; add it to the comma-separated `AEO_ALLOWED_BINARIES` and restart. Prefer a scoped wrapper over broad shells |
+| Task fails with "not allowed" / policy denied binary | Executable not in `AEO_ALLOWED_BINARIES` (defaults: Windows `node,git,python,python3`; Linux/macOS `node,npm,npx,git,python,python3`) | Confirm the intended binary; add it to the comma-separated `AEO_ALLOWED_BINARIES` and restart. Prefer a scoped wrapper over broad shells |
+| Windows: `npm`/`npx` not found, or `.cmd`/`.bat` command rejected | `.cmd`/`.bat` shims cannot be spawned with `shell: false`; Windows default allowlist omits `npm`/`npx` and explicit `.cmd`/`.bat` commands raise `ValidationError` | Run scripts through an allowed real executable: `node script.js` (for npm, e.g. `node "C:\Program Files\nodejs\node_modules\npm\bin\npm-cli.js" install` or an `.exe` on `PATH`) |
 | Task fails immediately with cwd error | `cwd` absolute or escapes `AEO_WORKSPACE_ROOT` | Use a relative `cwd` inside the workspace root; set `AEO_WORKSPACE_ROOT` (or `--workspace-root`) appropriately |
 | `401` from API/CLI | Missing/invalid token | Pass `--token`, set `AEO_TOKEN`, or ensure `<data-dir>/admin.key` exists and matches the server's data dir |
 | `403` from API | Role too low (viewer writing, non-admin reading audit) | Use an operator/admin key for mutations; admin for `/api/audit*` |
@@ -199,7 +215,7 @@ first event whose linkage/recomputed hash does not match. Actions:
 | `413` on `POST /api/runs` | JSON body larger than 1 MiB | Reduce pipeline/metadata size |
 | `/readyz` returns `503` | DB check failed (permissions, disk full, corrupt path) | Check `AEO_DATA_DIR` permissions/free space and server logs |
 | Run in `waiting_approval` forever | Approval gate not yet decided | `aeo approvals` → `aeo approve <id>` (or reject/cancel) |
-| Run failed with budget error | `maxDurationMs`, `maxTaskAttempts` or `maxCostUsd` exceeded | Increase budgets if appropriate, inspect retries with `aeo attempts` |
+| Run failed with budget error | `maxDurationMs`, `maxTaskAttempts` or `maxCostUsd` exceeded (`maxTaskAttempts` triggers immediately on attempt completion or lease recovery) | Increase budgets if appropriate, inspect retries with `aeo attempts` |
 | Task retries then fails | Non-zero exit/timeout; check output | `aeo attempts <run-id> <task-key>`; fix command or raise `timeoutMs` / `maxAttempts` in pipeline |
 | `aeo` not recognized after install | `PATH` not refreshed / `-NoPath` used | Open a new terminal, or run `~/.aeo/bin/aeo` (`$HOME\.aeo\bin\aeo.cmd`) and add the dir to `PATH` |
 | `npm run package` fails missing `web/dist` | Dashboard not built | `npm run web:build`, then `npm run package` |

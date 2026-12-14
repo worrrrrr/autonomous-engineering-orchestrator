@@ -16,10 +16,13 @@ adapters possible. v0.1 has no container runtime available and does not ship an 
 
 - `ShellAdapter implements WorkerAdapter` is the default executor. It spawns the executable
   directly with an argument vector and **never** sets `shell: true`.
-- Executable basenames must be in `allowedBinaries` (default `node`, `npm`, `npx`, `git`,
-  `python`, `python3`); `.exe`/`.cmd` suffixes are stripped for comparison on Windows.
-  Unknown binaries are rejected with a clear error. Operators can change the list with
-  `AEO_ALLOWED_BINARIES`.
+- Executable basenames must be in `allowedBinaries`. The default is platform-specific:
+  `node`, `git`, `python`, `python3` on Windows, and `node`, `npm`, `npx`, `git`, `python`,
+  `python3` on Linux/macOS. `npm`/`npx` are excluded on Windows because they are `.cmd` shims
+  that cannot be spawned with `shell: false`; any explicit `.cmd`/`.bat` command is rejected on
+  Windows with a `ValidationError` (use a real `.exe` or `node script.js`). The `.exe` suffix is
+  stripped for comparison on Windows. Unknown binaries are rejected with a clear error.
+  Operators can change the list with `AEO_ALLOWED_BINARIES`.
 - `cwd` is relative to `AEO_WORKSPACE_ROOT` (default process cwd), defaults to `.`, cannot be
   absolute and is resolved/verified to stay inside the workspace root before spawn
   (`resolveWorkspaceDir`).
@@ -39,11 +42,13 @@ adapters possible. v0.1 has no container runtime available and does not ship an 
   disallowed binaries; workspace containment by default; fewer ambient secrets leak to child
   processes; bounded output and reliable timeout kills; adapter seam for future backends.
 - Negative: pipelines that relied on shell features (pipes, redirection, globbing,
-  `&&`) must invoke an allowed binary such as `node`/`npm` or an explicit script; the
-  allowlist is not a security sandbox — any allowed binary (notably `node -e`) can run
+  `&&`) must invoke an allowed binary such as `node` or an explicit script; on Windows `npm`
+  and `npx` cannot be invoked directly (use a real `.exe` or `node script.js`). The
+  allowlist is not a security sandbox - any allowed binary (notably `node -e`) can run
   arbitrary code with the server user's OS privileges. Running untrusted pipelines requires a
   container, VM or low-privilege account; this is documented as a residual risk in
   `docs/threat-model.md`.
 - Operational: adding a binary requires editing `AEO_ALLOWED_BINARIES` and restarting;
   scripts that need a shell should be committed inside the workspace and launched via an
-  allowed runtime.
+  allowed runtime. On Windows, avoid `.cmd`/`.bat` shims: invoke the JavaScript entrypoint with
+  `node` (for example `node script.js`) or point the pipeline at a real `.exe`.

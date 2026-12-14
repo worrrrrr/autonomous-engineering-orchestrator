@@ -38,7 +38,7 @@
     if (!silent) refreshing = true;
     try {
       const [list, runs] = await Promise.all([
-        client.listApprovals(view === 'pending' ? { status: 'pending' } : undefined),
+        client.listApprovals(view === 'pending' ? { status: 'pending', limit: 1000 } : { limit: 1000 }),
         client.listRuns({ limit: 200 }),
       ]);
       if (stopped || seq !== requestSeq) return;

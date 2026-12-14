@@ -341,6 +341,12 @@ test('approval flow: wait, list, approve -> succeeded; reject -> failed', async 
     assert.equal(pendingList.status, 200);
     assert.ok(pendingList.body.approvals.some((a: { id: string }) => a.id === pending.id));
 
+    const limit1000 = await request(`${fx.url}/api/approvals?limit=1000`, { token: VIEWER });
+    assert.equal(limit1000.status, 200);
+    assert.ok(Array.isArray(limit1000.body.approvals));
+    const badApprovalLimit = await request(`${fx.url}/api/approvals?limit=0`, { token: VIEWER });
+    assert.equal(badApprovalLimit.status, 400);
+
     const viewerApprove = await request(`${fx.url}/api/approvals/${pending.id}/approve`, {
       method: 'POST',
       token: VIEWER,
@@ -532,6 +538,171 @@ test('rate limit returns 429 with Retry-After and health endpoints are exempt', 
     // Other keys have independent buckets.
     const admin = await request(`${fx.url}/api/me`, { token: ADMIN });
     assert.equal(admin.status, 200);
+  } finally {
+    await fx.close();
+  }
+});
+
+test('unauthenticated and invalid-token requests are rate limited by IP before auth rejection', async () => {
+  const metricsFx = await makeFixture({ rateLimitPerMin: 2 });
+  try {
+    const statuses: number[] = [];
+    for (let i = 0; i < 5; i += 1) {
+      const res = await request(`${metricsFx.url}/metrics`);
+      statuses.push(res.status);
+      if (res.status === 429) {
+        assert.equal(res.body.error.code, 'RATE_LIMITED');
+        assert.ok(Number(res.headers.get('retry-after')) >= 1);
+      }
+    }
+    assert.deepEqual(statuses, [401, 401, 429, 429, 429]);
+
+    // A valid key has its own bucket and is not blocked by the IP bucket.
+    const authed = await request(`${metricsFx.url}/api/me`, { token: VIEWER });
+    assert.equal(authed.status, 200);
+  } finally {
+    await metricsFx.close();
+  }
+
+  const apiFx = await makeFixture({ rateLimitPerMin: 2 });
+  try {
+    const statuses: number[] = [];
+    for (let i = 0; i < 5; i += 1) {
+      const res =
+        i < 2
+          ? await request(`${apiFx.url}/api/runs`)
+          : await request(`${apiFx.url}/api/runs`, { token: 'aeo_invalid_token' });
+      statuses.push(res.status);
+      if (res.status === 429) {
+        assert.equal(res.body.error.code, 'RATE_LIMITED');
+        assert.ok(Number(res.headers.get('retry-after')) >= 1);
+      }
+    }
+    assert.deepEqual(statuses, [401, 401, 429, 429, 429]);
+  } finally {
+    await apiFx.close();
+  }
+});
+
+test('HEAD is supported on API GET routes with no body and identical RBAC', async () => {
+  const fx = await makeFixture();
+  try {
+    const health = await request(`${fx.url}/healthz`, { method: 'HEAD' });
+    assert.equal(health.status, 200);
+    assert.equal(health.text, '');
+
+    const me = await request(`${fx.url}/api/me`, { method: 'HEAD', token: VIEWER });
+    assert.equal(me.status, 200);
+    assert.equal(me.text, '');
+    assert.match(me.headers.get('content-type') ?? '', /^application\/json/);
+    assert.ok(Number(me.headers.get('content-length')) > 0);
+    assert.ok(me.headers.get('x-request-id'));
+
+    const created = await request(`${fx.url}/api/runs`, {
+      method: 'POST',
+      token: OPERATOR,
+      body: { pipeline: runPipeline('head-flow') },
+    });
+    assert.equal(created.status, 201);
+    const runId = created.body.run.id as string;
+    const detail = await request(`${fx.url}/api/runs/${runId}`, { token: VIEWER });
+    const taskId = detail.body.tasks[0].id as string;
+
+    const cases: Array<{ path: string; token?: string; status: number }> = [
+      { path: '/api/me', token: VIEWER, status: 200 },
+      { path: '/api/me', status: 401 },
+      { path: '/api/runs', token: VIEWER, status: 200 },
+      { path: `/api/runs/${runId}`, token: VIEWER, status: 200 },
+      { path: `/api/runs/${runId}/events`, token: VIEWER, status: 200 },
+      { path: `/api/runs/${runId}/tasks/${encodeURIComponent(taskId)}/attempts`, token: VIEWER, status: 200 },
+      { path: '/api/approvals', token: VIEWER, status: 200 },
+      { path: '/api/audit', token: ADMIN, status: 200 },
+      { path: '/api/audit/verify', token: ADMIN, status: 200 },
+      { path: '/api/audit', token: VIEWER, status: 403 },
+      { path: '/api/audit', token: OPERATOR, status: 403 },
+    ];
+    for (const c of cases) {
+      const res = await request(`${fx.url}${c.path}`, {
+        method: 'HEAD',
+        ...(c.token ? { token: c.token } : {}),
+      });
+      assert.equal(res.status, c.status, `HEAD ${c.path}`);
+      assert.equal(res.text, '', `HEAD ${c.path} body must be empty`);
+      assert.ok(res.headers.get('x-request-id'), `HEAD ${c.path} request id`);
+    }
+
+    const streamHead = await request(`${fx.url}/api/runs/${runId}/stream`, {
+      method: 'HEAD',
+      token: VIEWER,
+    });
+    assert.equal(streamHead.status, 200);
+    assert.match(streamHead.headers.get('content-type') ?? '', /^text\/event-stream/);
+    assert.equal(streamHead.text, '');
+
+    const missingStreamHead = await request(`${fx.url}/api/runs/nope/stream`, {
+      method: 'HEAD',
+      token: VIEWER,
+    });
+    assert.equal(missingStreamHead.status, 404);
+
+    const meNoAuth = await request(`${fx.url}/api/me`, { method: 'HEAD' });
+    assert.equal(meNoAuth.status, 401);
+    assert.equal(meNoAuth.text, '');
+  } finally {
+    await fx.close();
+  }
+});
+
+test('GET /api/audit total is exact beyond 1000 rows and beforeId pagination avoids duplicates', async () => {
+  const fx = await makeFixture();
+  try {
+    for (let i = 1; i <= 1005; i += 1) {
+      fx.started.store.appendAudit({
+        actor: 'test',
+        action: 'test.event',
+        entityType: 'test',
+        entityId: String(i),
+        detail: { i },
+      });
+    }
+
+    const firstPage = await request(`${fx.url}/api/audit?limit=5`, { token: ADMIN });
+    assert.equal(firstPage.status, 200);
+    assert.equal(firstPage.body.total, 1005);
+    assert.equal(firstPage.body.events.length, 5);
+    const firstIds = firstPage.body.events.map((e: { id: number }) => e.id);
+    assert.deepEqual(firstIds, [1005, 1004, 1003, 1002, 1001]);
+
+    const cursor = firstIds[firstIds.length - 1]!;
+    const nextPage = await request(`${fx.url}/api/audit?limit=5&beforeId=${cursor}`, {
+      token: ADMIN,
+    });
+    assert.equal(nextPage.status, 200);
+    assert.equal(nextPage.body.total, 1005);
+    assert.equal(nextPage.body.events.length, 5);
+    const nextIds = nextPage.body.events.map((e: { id: number }) => e.id);
+    assert.deepEqual(nextIds, [1000, 999, 998, 997, 996]);
+    assert.equal(firstIds.filter((id: number) => nextIds.includes(id)).length, 0);
+
+    const defaultPage = await request(`${fx.url}/api/audit`, { token: ADMIN });
+    assert.equal(defaultPage.status, 200);
+    assert.equal(defaultPage.body.total, 1005);
+    assert.equal(defaultPage.body.events.length, 100);
+
+    const clamped = await request(`${fx.url}/api/audit?limit=5000`, { token: ADMIN });
+    assert.equal(clamped.status, 200);
+    assert.equal(clamped.body.total, 1005);
+    assert.equal(clamped.body.events.length, 1000);
+
+    for (const bad of ['0', '-5', 'abc', '1.5']) {
+      const invalid = await request(`${fx.url}/api/audit?beforeId=${encodeURIComponent(bad)}`, {
+        token: ADMIN,
+      });
+      assert.equal(invalid.status, 400, `beforeId=${bad}`);
+      assert.equal(invalid.body.error.code, 'VALIDATION_ERROR');
+    }
+    const badLimit = await request(`${fx.url}/api/audit?limit=0`, { token: ADMIN });
+    assert.equal(badLimit.status, 400);
   } finally {
     await fx.close();
   }

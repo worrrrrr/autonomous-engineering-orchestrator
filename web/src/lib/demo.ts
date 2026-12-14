@@ -1017,46 +1017,14 @@ export class DemoClient implements ApiClient {
     if (!run || !tasks || isTerminalRunStatus(run.status)) return;
     const nowMs = this.now();
     const now = this.iso(nowMs);
-
-    // 1. Approval gates: move pending approvalRequired tasks to waiting_approval once.
-    for (const task of tasks) {
-      if (task.status !== 'pending') continue;
-      if (!task.approvalRequired || task.approvedAt || task.attempt > 0) continue;
-      const existing = [...this.approvals.values()].find((a) => a.taskId === task.id && a.status === 'pending');
-      if (existing) continue;
-      task.status = 'waiting_approval';
-      const approval: Approval = {
-        id: `apr_${randomHex(8)}`,
-        runId,
-        taskId: task.id,
-        taskKey: task.key,
-        reason: `Task "${task.key}" requires approval before execution`,
-        status: 'pending',
-        requestedAt: now,
-        decidedAt: null,
-        decidedBy: null,
-        note: null,
-      };
-      this.approvals.set(approval.id, approval);
-      this.appendEvent(runId, 'approval.requested', {
-        approvalId: approval.id,
-        taskId: task.id,
-        taskKey: task.key,
-        reason: approval.reason,
-      });
-      this.appendEvent(runId, 'task.waiting_approval', { taskId: task.id, taskKey: task.key });
-      this.pushAudit(now, 'system', 'approval.requested', 'approval', approval.id, {
-        runId,
-        taskKey: task.key,
-        reason: approval.reason,
-      });
-    }
-
-    // 2. Dispatch ready tasks up to the run's concurrency limit.
     const byKey = new Map(tasks.map((t) => [t.key, t]));
     const limit = Math.max(1, run.concurrency);
+
+    // Dispatch loop mirrors the server scheduler order:
+    // ready (deps succeeded) -> retry backoff due -> approval gate -> concurrency slot.
+    // Approval is requested only once a task is ready; a pending approval keeps the task in
+    // waiting_approval (blocking dependents) until an operator decides.
     for (const task of tasks) {
-      if (tasks.filter((t) => t.status === 'running').length >= limit) break;
       if (task.status !== 'pending') continue;
       const depsOk = task.dependsOn.every((dep) => byKey.get(dep)?.status === 'succeeded');
       if (!depsOk) continue;
@@ -1067,10 +1035,53 @@ export class DemoClient implements ApiClient {
           continue;
         }
       }
+
+      if (task.approvalRequired && task.approvedAt === null && task.attempt === 0) {
+        const existing = [...this.approvals.values()].find((a) => a.taskId === task.id);
+        if (!existing) {
+          task.status = 'waiting_approval';
+          const approval: Approval = {
+            id: `apr_${randomHex(8)}`,
+            runId,
+            taskId: task.id,
+            taskKey: task.key,
+            reason: `Task "${task.key}" requires approval before execution`,
+            status: 'pending',
+            requestedAt: now,
+            decidedAt: null,
+            decidedBy: null,
+            note: null,
+          };
+          this.approvals.set(approval.id, approval);
+          this.appendEvent(runId, 'approval.requested', {
+            approvalId: approval.id,
+            taskId: task.id,
+            taskKey: task.key,
+            reason: approval.reason,
+          });
+          this.appendEvent(runId, 'task.waiting_approval', { taskId: task.id, taskKey: task.key });
+          this.pushAudit(now, 'system', 'approval.requested', 'approval', approval.id, {
+            runId,
+            taskKey: task.key,
+            reason: approval.reason,
+          });
+          continue;
+        }
+        if (existing.status === 'pending') {
+          task.status = 'waiting_approval';
+          continue;
+        }
+        if (existing.status === 'approved') {
+          task.approvedAt = existing.decidedAt ?? now;
+        } else {
+          continue;
+        }
+      }
+
+      if (tasks.filter((t) => t.status === 'running').length >= limit) continue;
       this.dispatchTask(run, task);
     }
 
-    // 3. Recompute status.
     this.recomputeRunStatus(runId);
   }
 
@@ -1334,7 +1345,8 @@ export class DemoClient implements ApiClient {
     if (filter.status) list = list.filter((a) => a.status === filter.status);
     if (filter.runId) list = list.filter((a) => a.runId === filter.runId);
     list.sort((a, b) => b.requestedAt.localeCompare(a.requestedAt));
-    return clone(list);
+    const limit = Math.min(Math.max(filter.limit ?? 50, 1), 1000);
+    return clone(list.slice(0, limit));
   }
 
   async approve(id: string, note?: string): Promise<{ approval: Approval; run: Run }> {
@@ -1546,12 +1558,16 @@ export class DemoClient implements ApiClient {
   }
 
   async listAudit(query: AuditQuery = {}): Promise<{ events: AuditEvent[]; total: number }> {
-    const sorted = [...this.auditEvents].sort((a, b) => b.id - a.id);
+    let sorted = [...this.auditEvents].sort((a, b) => b.id - a.id);
+    if (query.beforeId !== undefined && Number.isFinite(query.beforeId)) {
+      const beforeId = Math.floor(query.beforeId);
+      sorted = sorted.filter((event) => event.id < beforeId);
+    }
     const offset = Math.max(0, query.offset ?? 0);
-    const limit = Math.min(Math.max(query.limit ?? 100, 1), 500);
+    const limit = Math.min(Math.max(query.limit ?? 100, 1), 1000);
     return {
       events: clone(sorted.slice(offset, offset + limit)),
-      total: sorted.length,
+      total: this.auditEvents.length,
     };
   }
 

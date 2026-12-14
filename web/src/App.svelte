@@ -147,7 +147,7 @@
   async function refreshPendingCount() {
     if (!user) return;
     try {
-      const list = await client.listApprovals({ status: 'pending' });
+      const list = await client.listApprovals({ status: 'pending', limit: 1000 });
       pendingCount = list.length;
     } catch {
       /* badge refresh errors are ignored */

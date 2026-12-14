@@ -102,6 +102,69 @@ test('buildSafeEnv strips AEO secret keys and keeps safe overrides', () => {
   assert.equal(env.AEO_ADMIN_KEY, undefined);
 });
 
+test('DEFAULT_ALLOWED_BINARIES is platform-aware (Windows excludes npm/npx w .cmd shims)', () => {
+  assert.ok(DEFAULT_ALLOWED_BINARIES.includes('node'));
+  assert.ok(DEFAULT_ALLOWED_BINARIES.includes('git'));
+  assert.ok(DEFAULT_ALLOWED_BINARIES.includes('python'));
+  assert.ok(DEFAULT_ALLOWED_BINARIES.includes('python3'));
+  if (process.platform === 'win32') {
+    assert.equal(DEFAULT_ALLOWED_BINARIES.includes('npm'), false);
+    assert.equal(DEFAULT_ALLOWED_BINARIES.includes('npx'), false);
+    assert.equal(DEFAULT_ALLOWED_BINARIES.includes('npm.cmd'), false);
+    assert.equal(DEFAULT_ALLOWED_BINARIES.includes('npx.cmd'), false);
+  } else {
+    assert.ok(DEFAULT_ALLOWED_BINARIES.includes('npm'));
+    assert.ok(DEFAULT_ALLOWED_BINARIES.includes('npx'));
+  }
+});
+
+test('Windows: .cmd/.bat batch shims are rejected clearly before spawn', { skip: process.platform !== 'win32' }, async () => {
+  const root = tempRoot();
+  try {
+    const adapter = new ShellAdapter({ allowedBinaries: ['npm', 'npx', 'node'] });
+    for (const command of [
+      'npm.cmd',
+      'npx.cmd',
+      'NPM.CMD',
+      'node.cmd',
+      'C:\\Program Files\\nodejs\\npm.cmd',
+      'run.bat',
+    ]) {
+      await assert.rejects(
+        () => adapter.execute(makeContext(root, command, ['--version'])),
+        (err: unknown) => {
+          assert.ok(err instanceof ValidationError, String(err));
+          assert.match(err.message, /batch shim/i);
+          assert.match(err.message, /without a shell/i);
+          assert.match(err.message, /real \.exe|invoke "node"/i);
+          return true;
+        },
+      );
+    }
+
+    // Windows defaults exclude npm/npx so even bare `npm` is rejected by allowlist.
+    const defaults = new ShellAdapter();
+    assert.equal(defaults.isAllowed('npm'), false);
+    assert.equal(defaults.isAllowed('npx'), false);
+    assert.equal(defaults.isAllowed('node'), true);
+    for (const command of ['npm', 'npx']) {
+      await assert.rejects(
+        () => defaults.execute(makeContext(root, command, ['--version'])),
+        /not allowed/i,
+      );
+    }
+  } finally {
+    fs.rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test('POSIX: default allowlist accepts npm/npx', { skip: process.platform === 'win32' }, () => {
+  const adapter = new ShellAdapter();
+  assert.equal(adapter.isAllowed('npm'), true);
+  assert.equal(adapter.isAllowed('npx'), true);
+  assert.equal(adapter.isAllowed('node'), true);
+});
+
 test('ShellAdapter runs allowed binaries and captures stdout/stderr', async () => {
   const root = tempRoot();
   try {

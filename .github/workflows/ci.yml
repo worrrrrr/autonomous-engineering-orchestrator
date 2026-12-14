@@ -14,9 +14,13 @@ concurrency:
 
 jobs:
   check:
-    name: Check (typecheck, tests, web build)
-    runs-on: ubuntu-latest
+    name: Check (${{ matrix.os }})
+    runs-on: ${{ matrix.os }}
     timeout-minutes: 15
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, windows-latest]
     steps:
       - name: Checkout
         uses: actions/checkout@v4
@@ -33,7 +37,25 @@ jobs:
       - name: Run checks
         run: npm run check
 
+      - name: Parse Windows installer script
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          $errors = $null
+          $tokens = $null
+          [void][System.Management.Automation.Language.Parser]::ParseFile(
+            (Resolve-Path 'scripts/install.ps1').Path,
+            [ref]$tokens,
+            [ref]$errors
+          )
+          if ($errors.Count -gt 0) {
+            $errors | ForEach-Object { Write-Error $_.Message }
+            exit 1
+          }
+          Write-Host 'install.ps1 parse: OK (0 errors)'
+
       - name: Upload web build
+        if: runner.os == 'Linux'
         uses: actions/upload-artifact@v4
         with:
           name: web-dist

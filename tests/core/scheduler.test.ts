@@ -932,6 +932,256 @@ test('scheduler: per-attempt timeout marks attempt timed_out even if adapter ign
   assert.notEqual(store.listAttempts(run.id)[0]?.stdout, 'late');
 });
 
+test('scheduler: maxTaskAttempts exhausted on attempt completion fails immediately during long backoff', async (t) => {
+  const fake = makeAdapter(async () => ({ exitCode: 1, stdout: '', stderr: 'boom' }));
+  const { store, orch } = makeEnv(t, { adapter: fake });
+  const started = Date.now();
+  const { run } = await orch.createRun({
+    pipeline: pipelineOf([taskDef('flaky', { maxAttempts: 3, backoffMs: 60_000 })], {
+      budget: { maxTaskAttempts: 1 },
+    }),
+  });
+  await waitFor(orch, () => store.getRun(run.id)?.status === 'failed', 2000);
+  assert.ok(Date.now() - started < 1500, 'budget failure must not wait for retry backoff');
+
+  const finalRun = store.getRun(run.id);
+  assert.equal(finalRun?.status, 'failed');
+  assert.match(finalRun?.error ?? '', /maxTaskAttempts/);
+  const task = store.getTasks(run.id)[0];
+  assert.equal(task?.status, 'failed');
+  assert.equal(task?.nextRunAt, null);
+  assert.equal(store.listAttempts(run.id).length, 1);
+  const events = store.listEvents(run.id);
+  assert.equal(events.some((e) => e.type === 'task.retrying'), false);
+  assert.ok(events.some((e) => e.type === 'run.completed' && e.payload.status === 'failed'));
+  assert.equal(store.verifyAudit().valid, true);
+});
+
+test('scheduler: maxTaskAttempts allows runs that succeed exactly at the limit', async (t) => {
+  const fake = makeAdapter(async () => okResult({ stdout: 'ok' }));
+  const { store, orch } = makeEnv(t, { adapter: fake });
+
+  const { run: single } = await orch.createRun({
+    pipeline: pipelineOf([taskDef('only')], { budget: { maxTaskAttempts: 1 } }),
+  });
+  await waitFor(orch, () => store.getRun(single.id)?.status === 'succeeded');
+  assert.equal(store.getRun(single.id)?.status, 'succeeded');
+  assert.equal(store.getRun(single.id)?.error, null);
+
+  const { run: two } = await orch.createRun({
+    pipeline: pipelineOf([taskDef('one'), taskDef('two', { dependsOn: ['one'] })], {
+      concurrency: 1,
+      budget: { maxTaskAttempts: 2 },
+    }),
+  });
+  await waitFor(orch, () => store.getRun(two.id)?.status === 'succeeded');
+  assert.equal(store.getRun(two.id)?.status, 'succeeded');
+  assert.equal(store.getTasks(two.id).filter((x) => x.status === 'succeeded').length, 2);
+  assert.equal(store.listAttempts(two.id).length, 2);
+  assert.equal(store.verifyAudit().valid, true);
+});
+
+test('scheduler: lease recovery enforces maxTaskAttempts instead of requeueing', async (t) => {
+  const fake = makeAdapter(
+    (ctx) =>
+      new Promise<TaskResult>((_resolve, reject) => {
+        const onAbort = (): void => reject(new Error('cancelled'));
+        if (ctx.signal.aborted) onAbort();
+        else ctx.signal.addEventListener('abort', onAbort, { once: true });
+      }),
+  );
+  const { store, orch } = makeEnv(t, {
+    adapter: fake,
+    config: { leaseMs: 50, heartbeatMs: 100_000, instanceId: 'lease-budget-worker' },
+  });
+  const { run } = await orch.createRun({
+    pipeline: pipelineOf([taskDef('stale', { maxAttempts: 3, backoffMs: 60_000 })], {
+      budget: { maxTaskAttempts: 1 },
+    }),
+  });
+  await orch.tick();
+  assert.equal(store.getTasks(run.id)[0]?.status, 'running');
+  await delay(90);
+  await orch.tick();
+
+  const finalRun = store.getRun(run.id);
+  assert.equal(finalRun?.status, 'failed');
+  assert.match(finalRun?.error ?? '', /maxTaskAttempts/);
+  const task = store.getTasks(run.id)[0];
+  assert.equal(task?.status, 'failed');
+  assert.equal(task?.nextRunAt, null);
+  const attempts = store.listAttempts(run.id);
+  assert.equal(attempts.length, 1);
+  assert.equal(attempts[0]?.status, 'lease_expired');
+  const events = store.listEvents(run.id);
+  assert.equal(events.some((e) => e.type === 'task.retrying'), false);
+  assert.ok(events.some((e) => e.type === 'run.completed' && e.payload.status === 'failed'));
+  assert.equal(store.verifyAudit().valid, true);
+});
+
+test('scheduler: stop() requeue then fresh orchestrator on same DB completes with monotonic attempt numbers', async (t) => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'aeo-core-stop-restart-'));
+  const dbPath = path.join(dir, 'aeo.db');
+  const store1 = new Store(dbPath);
+  const errors: unknown[][] = [];
+  const hanging = makeAdapter(
+    (ctx) =>
+      new Promise<TaskResult>((_resolve, reject) => {
+        const onAbort = (): void => reject(new Error('cancelled'));
+        if (ctx.signal.aborted) onAbort();
+        else ctx.signal.addEventListener('abort', onAbort, { once: true });
+      }),
+  );
+  const orch1 = new Orchestrator({
+    store: store1,
+    adapter: hanging,
+    config: {
+      workspaceRoot: dir,
+      leaseMs: 5000,
+      heartbeatMs: 1000,
+      pollMs: 5,
+      instanceId: 'stop-A',
+    },
+    logger: {
+      info: () => {},
+      warn: (...args: unknown[]) => errors.push(args),
+      error: (...args: unknown[]) => errors.push(args),
+      debug: () => {},
+    },
+  });
+  const store2 = new Store(dbPath);
+  const orch2 = new Orchestrator({
+    store: store2,
+    adapter: makeAdapter(async () => okResult({ stdout: 'resumed after stop' })),
+    config: {
+      workspaceRoot: dir,
+      leaseMs: 5000,
+      heartbeatMs: 1000,
+      pollMs: 5,
+      instanceId: 'stop-B',
+    },
+    logger: {
+      info: () => {},
+      warn: (...args: unknown[]) => errors.push(args),
+      error: (...args: unknown[]) => errors.push(args),
+      debug: () => {},
+    },
+  });
+  t.after(async () => {
+    await orch1.stop();
+    await orch2.stop();
+    store1.close();
+    store2.close();
+    try {
+      fs.rmSync(dir, { recursive: true, force: true });
+    } catch {
+      // ignore
+    }
+  });
+
+  orch1.start();
+  const { run } = await orch1.createRun({
+    pipeline: pipelineOf([taskDef('resume', { timeoutMs: 10_000 })]),
+  });
+  const taskId = store1.getTasks(run.id)[0]?.id ?? '';
+  await waitUntil(() => store1.getTask(taskId)?.status === 'running');
+  await orch1.stop();
+
+  const afterStop = store1.getTask(taskId);
+  assert.equal(afterStop?.status, 'pending');
+  assert.equal(afterStop?.attempt, 0);
+  let attempts = store1.listAttempts(run.id);
+  assert.equal(attempts.length, 1);
+  assert.equal(attempts[0]?.status, 'cancelled');
+  assert.equal(attempts[0]?.attemptNo, 1);
+
+  // Fresh orchestrator on the same DB file picks up the requeued task.
+  await waitFor(orch2, () => store2.getRun(run.id)?.status === 'succeeded');
+  const finalRun = store2.getRun(run.id);
+  assert.equal(finalRun?.status, 'succeeded');
+  const finalTask = store2.getTask(taskId);
+  assert.equal(finalTask?.status, 'succeeded');
+  assert.equal(finalTask?.attempt, 1);
+  attempts = store2.listAttempts(run.id);
+  assert.equal(attempts.length, 2);
+  assert.deepEqual(
+    attempts.map((a) => a.attemptNo),
+    [1, 2],
+  );
+  assert.deepEqual(
+    attempts.map((a) => a.status),
+    ['cancelled', 'succeeded'],
+  );
+  assert.equal(attempts[1]?.stdout, 'resumed after stop');
+  assert.deepEqual(new Set(attempts.map((a) => `${a.taskId}:${a.attemptNo}`)).size, 2);
+  const startedEvents = store2
+    .listEvents(run.id)
+    .filter((e) => e.type === 'task.started')
+    .map((e) => e.payload.attempt);
+  assert.deepEqual(startedEvents, [1, 2]);
+  assert.equal(errors.length, 0, `unexpected logger errors: ${JSON.stringify(errors)}`);
+  assert.equal(store2.verifyAudit().valid, true);
+});
+
+test('scheduler: cancelRun bulk-cancels more than 500 pending approvals for the run', async (t) => {
+  const { store, orch } = makeEnv(t);
+  const count = 520;
+  const tasks = Array.from({ length: count }, (_value, index) =>
+    taskDef(`t${index}`, { approvalRequired: true }),
+  );
+  const { run } = await orch.createRun({ pipeline: pipelineOf(tasks) });
+  const createdTasks = store.getTasks(run.id);
+  assert.equal(createdTasks.length, count);
+
+  store.transaction(() => {
+    for (let i = 0; i < count; i += 1) {
+      const task = createdTasks[i];
+      assert.ok(task);
+      store.updateTask(task.id, { status: 'waiting_approval' });
+      store.insertApproval({
+        id: `ap-${i}`,
+        runId: run.id,
+        taskId: task.id,
+        taskKey: task.key,
+        reason: `Task "${task.key}" requires approval before execution`,
+        status: 'pending',
+        requestedAt: new Date(Date.UTC(2026, 0, 1, 0, 0, i)).toISOString(),
+        decidedAt: null,
+        decidedBy: null,
+        note: null,
+      });
+    }
+    store.updateRun(run.id, { status: 'waiting_approval' });
+  });
+
+  assert.equal(store.listApprovals({ runId: run.id, status: 'pending' }).length, 100);
+  assert.equal(store.listApprovals({ runId: run.id, status: 'pending', limit: 1000 }).length, count);
+  assert.equal(store.listApprovalsForRun(run.id).length, count);
+
+  const cancelled = await orch.cancelRun(run.id, 'operator:bulk');
+  assert.equal(cancelled.status, 'cancelled');
+  const approvals = store.listApprovalsForRun(run.id);
+  assert.equal(approvals.length, count);
+  assert.ok(approvals.every((a) => a.status === 'cancelled'));
+  assert.ok(
+    approvals.every((a) => a.decidedBy === 'operator:bulk' && typeof a.decidedAt === 'string'),
+  );
+  assert.equal(store.listApprovals({ runId: run.id, status: 'pending', limit: 1000 }).length, 0);
+  assert.ok(store.getTasks(run.id).every((task) => task.status === 'cancelled'));
+
+  const events = store.listEvents(run.id, 0, 2000);
+  assert.equal(
+    events.filter(
+      (e) => e.type === 'approval.decided' && e.payload.status === 'cancelled',
+    ).length,
+    count,
+  );
+  const audit = store.listAuditAscending().find((a) => a.action === 'run.cancelled');
+  assert.equal((audit?.detail as Record<string, unknown>).cancelledApprovals, count);
+  assert.equal((audit?.detail as Record<string, unknown>).cancelledTasks, count);
+  assert.equal(store.verifyAudit().valid, true);
+});
+
 test('scheduler: createRun is idempotent on idempotencyKey without duplicate events/audit', async (t) => {
   const { store, orch } = makeEnv(t);
   const pipeline = pipelineOf([taskDef('a'), taskDef('b', { dependsOn: ['a'] })]);

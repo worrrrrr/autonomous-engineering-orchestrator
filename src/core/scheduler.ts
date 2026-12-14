@@ -406,18 +406,15 @@ export class Orchestrator {
           });
         }
       }
-      const pendingApprovals = this.store.listApprovals({
-        runId,
-        status: 'pending',
-        limit: 500,
+      const pendingApprovals = this.store
+        .listApprovalsForRun(runId)
+        .filter((approval) => approval.status === 'pending');
+      const cancelledApprovals = this.store.cancelPendingApprovalsForRun(runId, {
+        at: now,
+        by: actor,
+        note: 'Run cancelled',
       });
       for (const approval of pendingApprovals) {
-        this.store.updateApproval(approval.id, {
-          status: 'cancelled',
-          decidedAt: now,
-          decidedBy: actor,
-          note: approval.note ?? 'Run cancelled',
-        });
         events.push({
           runId,
           type: 'approval.decided',
@@ -445,7 +442,7 @@ export class Orchestrator {
         detail: {
           previousStatus,
           cancelledTasks,
-          cancelledApprovals: pendingApprovals.length,
+          cancelledApprovals,
         },
       });
       transitioned = true;
@@ -709,8 +706,11 @@ export class Orchestrator {
             durationMs: elapsedMs(attempt.startedAt, nowMs),
             error: leaseError,
           });
+          const leaseBudgetError = this.checkRunBudgets(run, nowMs, {
+            forceMaxAttempts: true,
+          });
 
-          if (task.attempt < task.maxAttempts) {
+          if (task.attempt < task.maxAttempts && !leaseBudgetError) {
             const nextRunAt = new Date(nowMs + retryDelayMs(task.backoffMs, task.attempt)).toISOString();
             this.store.updateTask(task.id, {
               status: 'pending',
@@ -727,7 +727,7 @@ export class Orchestrator {
                 taskId: task.id,
                 taskKey: task.key,
                 status: 'pending',
-                attempt: task.attempt,
+                attempt: attempt.attemptNo,
                 maxAttempts: task.maxAttempts,
                 nextRunAt,
                 error: leaseError,
@@ -738,7 +738,8 @@ export class Orchestrator {
             return true;
           }
 
-          const taskError = `Attempt ${task.attempt}/${task.maxAttempts} failed: ${leaseError}`;
+          const baseTaskError = `Attempt ${task.attempt}/${task.maxAttempts} failed: ${leaseError}`;
+          const taskError = leaseBudgetError ?? baseTaskError;
           this.store.updateTask(task.id, {
             status: 'failed',
             error: taskError,
@@ -757,12 +758,20 @@ export class Orchestrator {
               taskKey: task.key,
               status: 'failed',
               error: taskError,
-              attempt: task.attempt,
+              attempt: attempt.attemptNo,
             },
           });
-          this.cascadeFailInTx(run.id, `Task "${task.key}" failed: ${leaseError}`, 'system', now, events, audits, {
-            failingTaskId: task.id,
-          });
+          this.cascadeFailInTx(
+            run.id,
+            leaseBudgetError ?? `Task "${task.key}" failed: ${leaseError}`,
+            'system',
+            now,
+            events,
+            audits,
+            {
+              failingTaskId: task.id,
+            },
+          );
           abortRunId = run.id;
           abortedRunFail = true;
           return true;
@@ -784,7 +793,10 @@ export class Orchestrator {
           });
           return true;
         }
-        if (task.attempt < task.maxAttempts) {
+        const orphanBudgetError = this.checkRunBudgets(run, nowMs, {
+          forceMaxAttempts: true,
+        });
+        if (task.attempt < task.maxAttempts && !orphanBudgetError) {
           const nextRunAt = new Date(
             nowMs + retryDelayMs(task.backoffMs, Math.max(1, task.attempt)),
           ).toISOString();
@@ -813,7 +825,7 @@ export class Orchestrator {
           this.recomputeRunInTx(run.id, events, audits);
           return true;
         }
-        const taskError = 'Lease expired';
+        const taskError = orphanBudgetError ?? 'Lease expired';
         this.store.updateTask(task.id, {
           status: 'failed',
           error: taskError,
@@ -835,9 +847,17 @@ export class Orchestrator {
             attempt: task.attempt,
           },
         });
-        this.cascadeFailInTx(run.id, `Task "${task.key}" failed: ${taskError}`, 'system', now, events, audits, {
-          failingTaskId: task.id,
-        });
+        this.cascadeFailInTx(
+          run.id,
+          orphanBudgetError ?? `Task "${task.key}" failed: ${taskError}`,
+          'system',
+          now,
+          events,
+          audits,
+          {
+            failingTaskId: task.id,
+          },
+        );
         abortRunId = run.id;
         abortedRunFail = true;
         return true;
@@ -1102,7 +1122,11 @@ export class Orchestrator {
 
       const nowMs = Date.now();
       const now = new Date(nowMs).toISOString();
-      const attemptNo = freshTask.attempt + 1;
+      // Attempt row numbers are monotonic per task (MAX(attempt_no) + 1), while
+      // task.attempt counts consumed retry budget. They are equal in normal runs,
+      // and diverge only after a graceful stop leaves a cancelled attempt row.
+      const attemptNo = this.store.getMaxAttemptNoForTask(freshTask.id) + 1;
+      const consumedAttempt = freshTask.attempt + 1;
       const attempt: Attempt = {
         id: randomUUID(),
         runId: freshTask.runId,
@@ -1124,7 +1148,7 @@ export class Orchestrator {
       this.store.insertAttempt(attempt);
       const updatedTask = this.store.updateTask(freshTask.id, {
         status: 'running',
-        attempt: attemptNo,
+        attempt: consumedAttempt,
         workerId: this.config.instanceId,
         leaseExpiresAt: new Date(nowMs + this.config.leaseMs).toISOString(),
         startedAt: freshTask.startedAt ?? now,
@@ -1167,7 +1191,7 @@ export class Orchestrator {
       const env = buildSafeEnv(task.command.env ?? {});
       context = {
         run,
-        task: { ...task, attempt: attemptNo },
+        task,
         attemptId: attempt.id,
         cwd,
         env,
@@ -1453,65 +1477,100 @@ export class Orchestrator {
             attempt: attempt.attemptNo,
           },
         });
-      } else if (task.attempt < task.maxAttempts) {
-        const delay = retryDelayMs(task.backoffMs, task.attempt);
-        const nextRunAt = new Date(nowMs + delay).toISOString();
-        this.store.updateTask(task.id, {
-          status: 'pending',
-          workerId: null,
-          leaseExpiresAt: null,
-          nextRunAt,
-          error: safeError,
-          exitCode,
-        });
-        events.push({
-          runId: run.id,
-          type: 'task.retrying',
-          payload: {
-            runId: run.id,
-            taskId: task.id,
-            taskKey: task.key,
-            status: 'pending',
-            attempt: task.attempt,
-            maxAttempts: task.maxAttempts,
-            nextRunAt,
-            error: safeError,
-          },
-        });
       } else {
-        this.store.updateTask(task.id, {
-          status: 'failed',
-          error: safeError,
-          exitCode,
-          finishedAt: now,
-          workerId: null,
-          leaseExpiresAt: null,
-          nextRunAt: null,
-        });
-        events.push({
-          runId: run.id,
-          type: 'task.failed',
-          payload: {
-            runId: run.id,
-            taskId: task.id,
-            taskKey: task.key,
-            status: 'failed',
-            error: safeError,
-            attempt: attempt.attemptNo,
-            exitCode,
-          },
-        });
         const freshRunForFailure = this.store.getRun(run.id);
         const budgetErrorOnFailure =
           freshRunForFailure && !isTerminalRun(freshRunForFailure.status)
-            ? this.checkRunBudgets(freshRunForFailure, nowMs)
+            ? this.checkRunBudgets(freshRunForFailure, nowMs, { forceMaxAttempts: true })
             : null;
-        const runError = budgetErrorOnFailure ?? `Task "${task.key}" failed: ${safeError}`;
-        this.cascadeFailInTx(run.id, runError, 'system', now, events, audits, {
-          failingTaskId: task.id,
-        });
-        abortRunId = run.id;
-        return;
+
+        if (budgetErrorOnFailure) {
+          // Budget exhausted (maxTaskAttempts/cost/duration): fail immediately,
+          // do not schedule a retry or leave the task pending.
+          this.store.updateTask(task.id, {
+            status: 'failed',
+            error: safeError,
+            exitCode,
+            finishedAt: now,
+            workerId: null,
+            leaseExpiresAt: null,
+            nextRunAt: null,
+          });
+          events.push({
+            runId: run.id,
+            type: 'task.failed',
+            payload: {
+              runId: run.id,
+              taskId: task.id,
+              taskKey: task.key,
+              status: 'failed',
+              error: safeError,
+              attempt: attempt.attemptNo,
+              exitCode,
+            },
+          });
+          this.cascadeFailInTx(run.id, budgetErrorOnFailure, 'system', now, events, audits, {
+            failingTaskId: task.id,
+          });
+          abortRunId = run.id;
+          return;
+        }
+
+        if (task.attempt < task.maxAttempts) {
+          const delay = retryDelayMs(task.backoffMs, task.attempt);
+          const nextRunAt = new Date(nowMs + delay).toISOString();
+          this.store.updateTask(task.id, {
+            status: 'pending',
+            workerId: null,
+            leaseExpiresAt: null,
+            nextRunAt,
+            error: safeError,
+            exitCode,
+          });
+          events.push({
+            runId: run.id,
+            type: 'task.retrying',
+            payload: {
+              runId: run.id,
+              taskId: task.id,
+              taskKey: task.key,
+              status: 'pending',
+              attempt: attempt.attemptNo,
+              maxAttempts: task.maxAttempts,
+              nextRunAt,
+              error: safeError,
+            },
+          });
+        } else {
+          this.store.updateTask(task.id, {
+            status: 'failed',
+            error: safeError,
+            exitCode,
+            finishedAt: now,
+            workerId: null,
+            leaseExpiresAt: null,
+            nextRunAt: null,
+          });
+          events.push({
+            runId: run.id,
+            type: 'task.failed',
+            payload: {
+              runId: run.id,
+              taskId: task.id,
+              taskKey: task.key,
+              status: 'failed',
+              error: safeError,
+              attempt: attempt.attemptNo,
+              exitCode,
+            },
+          });
+          const runError = `Task "${task.key}" failed: ${safeError}`;
+          this.cascadeFailInTx(run.id, runError, 'system', now, events, audits, {
+            failingTaskId: task.id,
+          });
+          abortRunId = run.id;
+          return;
+        }
       }
 
       const freshRun = this.store.getRun(run.id);
@@ -1535,12 +1594,40 @@ export class Orchestrator {
   // State transition helpers
   // ---------------------------------------------------------------------------
 
-  private checkRunBudgets(run: Run, nowMs: number = Date.now()): string | null {
+  private checkRunBudgets(
+    run: Run,
+    nowMs: number = Date.now(),
+    opts: { forceMaxAttempts?: boolean } = {},
+  ): string | null {
     const budget = run.budget ?? {};
     if (budget.maxDurationMs !== undefined) {
       const startedMs = Date.parse(run.startedAt ?? run.createdAt);
       if (Number.isFinite(startedMs) && nowMs - startedMs > budget.maxDurationMs) {
         return `Run budget exceeded: maxDurationMs (${budget.maxDurationMs}ms)`;
+      }
+    }
+    if (budget.maxTaskAttempts !== undefined) {
+      const tasks = this.store.getTasks(run.id);
+      const allSucceeded = tasks.length > 0 && tasks.every((t) => t.status === 'succeeded');
+      if (!allSucceeded) {
+        // While attempts are only in flight and no other task is waiting for a
+        // future attempt, let the final in-flight attempt finish so a run can
+        // still succeed exactly at the budget limit (success precedence).
+        const needsWork =
+          opts.forceMaxAttempts === true ||
+          tasks.some(
+            (t) =>
+              t.status === 'pending' ||
+              t.status === 'waiting_approval' ||
+              t.status === 'failed' ||
+              t.status === 'cancelled',
+          );
+        if (needsWork) {
+          const totals = this.store.getRunAttemptTotals(run.id);
+          if (totals.count >= budget.maxTaskAttempts) {
+            return `Run budget exceeded: maxTaskAttempts (${budget.maxTaskAttempts})`;
+          }
+        }
       }
     }
     if (budget.maxCostUsd !== undefined) {
@@ -1683,18 +1770,15 @@ export class Orchestrator {
       }
     }
 
-    const pendingApprovals = this.store.listApprovals({
-      runId,
-      status: 'pending',
-      limit: 500,
+    const pendingApprovals = this.store
+      .listApprovalsForRun(runId)
+      .filter((approval) => approval.status === 'pending');
+    this.store.cancelPendingApprovalsForRun(runId, {
+      at: now,
+      by: actor,
+      note: 'Run failed',
     });
     for (const approval of pendingApprovals) {
-      this.store.updateApproval(approval.id, {
-        status: 'cancelled',
-        decidedAt: now,
-        decidedBy: actor,
-        note: approval.note ?? 'Run failed',
-      });
       events.push({
         runId,
         type: 'approval.decided',

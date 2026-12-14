@@ -19,8 +19,10 @@ a CLI and a modern web dashboard — with **zero runtime dependencies** on Node.
 - **Human approval gates** — mark a task `approvalRequired`; it waits in `waiting_approval`
   until an operator approves or rejects it.
 - **Budgets** — cap wall-clock duration, total task attempts and cumulative adapter cost.
-- **Hash-chained audit trail** — every state change appends an audit event linked to the
-  previous one by SHA-256; verify the chain via CLI or API.
+- **Hash-chained audit trail** — run lifecycle events (`run.created`, `run.completed`,
+  `run.cancelled`) and approval decisions (`approval.approved`, `approval.rejected`) append
+  audit records linked to the previous one by SHA-256; verify the chain via CLI or API. Task
+  progress is tracked separately as run events.
 - **RBAC API keys** — `admin`, `operator` and `viewer` roles. Only SHA-256 key hashes are
   stored on disk; a local admin key is generated on first start in `data/admin.key`.
 - **REST + SSE API** — idempotent run creation (`Idempotency-Key`), run/task/attempt/approval
@@ -30,8 +32,10 @@ a CLI and a modern web dashboard — with **zero runtime dependencies** on Node.
 - **Web dashboard** — Svelte 5 + Vite 8 ops console with a live mode (same-origin API + SSE)
   and a zero-backend demo mode for GitHub Pages.
 - **Safe shell execution** — `ShellAdapter` spawns processes without a shell, enforces a
-  binary allowlist, confines `cwd` to the workspace root, caps output at 64 KiB per stream and
-  strips secret-looking `AEO_*` environment variables.
+  platform-specific binary allowlist (`node,git,python,python3` on Windows; adds `npm` and
+  `npx` on Linux/macOS), confines `cwd` to the workspace root, caps output at 64 KiB per stream
+  and strips secret-looking `AEO_*` environment variables. On Windows, explicit `.cmd`/`.bat`
+  commands are rejected — use a real `.exe` or `node script.js`.
 - **Zero runtime npm dependencies** — runs `.ts` files natively on Node.js 26 and uses
   built-in `node:sqlite` and `node:test`. Dev dependencies are only TypeScript, Vite, Svelte
   and type definitions.
@@ -139,8 +143,9 @@ installer prints the `PATH` line). Pin a version with
 Invoke as `node src/cli.ts <command>` from a checkout, or `aeo <command>` from a release.
 Global options: `--server URL` (`AEO_SERVER`, default `http://127.0.0.1:8787`), `--token KEY`
 (`AEO_TOKEN`, otherwise the contents of `<data-dir>/admin.key`), `--data-dir DIR`
-(`AEO_DATA_DIR`, default `./data`) and `-h`/`--help`. Tokens are never printed. Unknown flags
-exit with code `2`.
+(`AEO_DATA_DIR`, default `./data`) and `-h`/`--help`. Existing tokens are never printed or
+logged; `aeo keys create` intentionally prints the newly created key once so you can store it.
+Unknown flags exit with code `2`.
 
 | Command | What it does |
 |---|---|
@@ -154,7 +159,7 @@ exit with code `2`.
 | `aeo attempts <run-id> <task-id-or-key>` | Print attempt logs (stdout/stderr, exit code, timing) for a task. Alias: `aeo logs`. |
 | `aeo cancel <run-id>` | Cancel a non-terminal run and its unfinished tasks. |
 | `aeo audit [--verify] [--json]` | List audit events, or verify the hash chain. |
-| `aeo keys create --role R --name N` | Create a local API key (`admin`, `operator` or `viewer`). |
+| `aeo keys create --role R --name N` | Create a local API key (`admin`, `operator` or `viewer`). Prints the new key once; store it immediately. |
 | `aeo keys list` | List local API keys (metadata only, never secrets). |
 | `aeo keys revoke <id-or-prefix>` | Revoke a local API key by id (prefix accepted). |
 | `aeo version` · `aeo help` | Print the version or usage. |
@@ -164,29 +169,31 @@ exit with code `2`.
 All `/api/*` routes require `Authorization: Bearer <key>` (except SSE, which also accepts
 `?token=<key>` for `EventSource`). Errors use `{ "error": { "code", "message", "details"? } }`.
 Viewer = read-only GET/HEAD (audit is admin-only); operator = viewer + create/cancel/approve/reject;
-admin = everything.
+admin = everything. `HEAD` is accepted on API `GET` routes with the same authentication and
+role rules (status and headers only, no response body).
 
 | Method & path | Role | Description |
 |---|---|---|
 | `GET /healthz` | public | Liveness: `200 { "status": "ok" }`. |
-| `GET /readyz` | public | Readiness: `200 { "status": "ready" }`, or `503` if the DB check fails. |
+| `GET /readyz` | public | Readiness: `200 { "status": "ready" }`, or `503 { "status": "not_ready" }` if the DB check fails. |
 | `GET /metrics` | any key | Prometheus text metrics (`aeo_runs_by_status`, `aeo_tasks_by_status`, `aeo_attempts_total`, `aeo_http_requests_total`, `aeo_tasks_in_flight`). |
 | `GET /api/me` | any key | Current key identity: `{ id, name, role }`. |
 | `POST /api/runs` | operator+ | Body `{ "pipeline": PipelineDefinition }`; optional `Idempotency-Key` header. `201 { run, replayed: false }`; replay returns `200 { run, replayed: true }`. |
 | `GET /api/runs?status=&limit=&offset=` | viewer+ | `{ runs }` newest first. |
-| `GET /api/runs/:id` | viewer+ | `{ run, tasks, approvals, attempts }`. |
+| `GET /api/runs/:id` | viewer+ | `{ run, tasks, approvals, attempts }` (all approvals for the run). |
 | `POST /api/runs/:id/cancel` | operator+ | `{ run }`. |
 | `GET /api/runs/:id/events?after=0&limit=500` | viewer+ | `{ events }` with `seq > after`. |
 | `GET /api/runs/:id/stream?after=0` | Bearer or `?token=` | SSE (`event: <type>`, `data: <json>`), replay then live, 15 s `: ping` heartbeats; closes on terminal run. |
 | `GET /api/runs/:id/tasks/:taskId/attempts` | viewer+ | `{ attempts }` for a task (`taskId` is the task id). |
-| `GET /api/approvals?status=&runId=` | viewer+ | `{ approvals }` newest first. |
+| `GET /api/approvals?status=&runId=&limit=` | viewer+ | `{ approvals }` newest first; `limit` 1–1000 (default 100; values above 1000 are clamped). |
 | `POST /api/approvals/:id/approve` | operator+ | Body `{ note? }` → `{ approval, run }`. |
 | `POST /api/approvals/:id/reject` | operator+ | Body `{ note? }` → `{ approval, run }`. |
-| `GET /api/audit?limit=&offset=` | admin | `{ events, total }`. |
+| `GET /api/audit?limit=&offset=&beforeId=` | admin | `{ events, total }` newest first; `total` is the exact audit count; `limit` 1–1000 (default 100; larger values clamp to 1000); `beforeId` returns events with `id < beforeId` for stable pagination. |
 | `GET /api/audit/verify` | admin | `{ valid, count, brokenAt?, reason? }`. |
 
 Other behavior: JSON body limit 1 MiB (`413`), per-key/per-IP fixed-window rate limit 60 s
-(`429` + `Retry-After`), `X-Request-Id` echoed, security headers on responses and a strict CSP
+on `/api/*` and `/metrics` before auth rejection (`429` + `Retry-After`; health, readiness and
+static assets are exempt), `X-Request-Id` echoed, security headers on responses and a strict CSP
 on HTML, static dashboard served from `web/dist` with SPA fallback, CORS disabled unless
 `AEO_CORS_ORIGIN` names one allowed origin. An OpenAPI description of the main routes is in
 [docs/openapi.yaml](docs/openapi.yaml).
@@ -216,7 +223,7 @@ Environment variables (CLI flags override where available):
 | `AEO_HEARTBEAT_MS` | `leaseMs / 3` | Lease extension heartbeat interval for running tasks. |
 | `AEO_POLL_MS` | `100` | Scheduler polling interval. |
 | `AEO_MAX_CONCURRENCY` | `8` | Global cap on concurrently running tasks across all runs. |
-| `AEO_ALLOWED_BINARIES` | `node,npm,npx,git,python,python3` | Comma-separated `ShellAdapter` binary allowlist. |
+| `AEO_ALLOWED_BINARIES` | Windows: `node,git,python,python3`; Linux/macOS: `node,npm,npx,git,python,python3` | Comma-separated `ShellAdapter` binary allowlist. |
 | `AEO_RATE_LIMIT_PER_MIN` | `240` | Fixed-window request limit per API key / IP; `0` disables. |
 | `AEO_CORS_ORIGIN` | _(unset)_ | If set, allow this single origin for `/api/*` with preflight. |
 | `AEO_API_KEYS` | _(unset)_ | JSON array `[{ "id", "name", "role", "key" }]` overriding the key file (plaintext keys stay in env only). |
@@ -228,20 +235,27 @@ Child processes started by `ShellAdapter` receive a safe base environment (`PATH
 `LOCALAPPDATA`) plus the task's explicit `env`, with keys matching `AEO_.*(KEY|TOKEN|SECRET)`
 stripped.
 
+On Windows, `npm` and `npx` are `.cmd` shims that cannot be spawned with `shell: false`, so they
+are excluded from the default allowlist and any explicit `.cmd`/`.bat` command is rejected. Use
+a real `.exe` or invoke scripts through `node` (for example `node script.js`).
+
 ## Security overview
 
 - API keys are random (`aeo_admin_<48 hex>` for the generated admin key) and stored only as
   SHA-256 hashes in `api-keys.json`; the plaintext admin key is written once to `data/admin.key`.
   Role checks are enforced server-side on every route.
 - `ShellAdapter` never uses a shell (`shell: true` is never set): commands are executed from
-  an argument vector, the executable basename must be in the allowlist, `cwd` is resolved and
-  verified inside `AEO_WORKSPACE_ROOT`, output is capped at 64 KiB per stream, and timeouts or
-  cancellation kill the process tree.
+  an argument vector, the executable basename must be in the allowlist (platform-specific
+  default; Windows omits `npm`/`npx` and rejects explicit `.cmd`/`.bat` commands), `cwd` is
+  resolved and verified inside `AEO_WORKSPACE_ROOT`, output is capped at 64 KiB per stream, and
+  timeouts or cancellation kill the process tree.
 - Logs and errors pass through redaction (`bearer` tokens, `sk-…`, `ghp_…`, `github_pat_…`,
   `AKIA…`, URL secrets, JSON password fields, etc.). Attempt output is stored as captured by
   the adapter.
-- State changes are recorded in a SHA-256 hash-chained audit log; `aeo audit --verify` reports
-  the first broken event id.
+- Run lifecycle events (`run.created`, `run.completed`, `run.cancelled`) and approval decisions
+  (`approval.approved`, `approval.rejected`) are recorded in a SHA-256 hash-chained audit log;
+  task progress is stored as run events, not audit rows. `aeo audit --verify` reports the first
+  broken event id.
 - HTTP hardening: 1 MiB JSON body cap, rate limiting, `nosniff` / `X-Frame-Options: DENY` /
   `Referrer-Policy: no-referrer`, strict CSP on HTML, path-safe static serving, CORS off by default.
 - **No OS sandbox:** approved binaries run on the host with the server user's privileges. Run

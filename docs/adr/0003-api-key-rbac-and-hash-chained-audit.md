@@ -26,13 +26,19 @@ access might read or modify.
   (viewer + create run, cancel, approve/reject), `admin` (everything including audit).
   `/metrics` requires any valid key; `/healthz`, `/readyz`, static assets and `GET /` are
   public. Role checks happen server-side on every request.
-- **Accountability:** state-changing operations append audit events with actor convention
-  (`key:<id> (<name>)` for API, `cli:<func>` for CLI, `system` for scheduler) inside a
-  serialized transaction. Each event stores `prevHash` and
+- **Accountability:** run lifecycle changes and approval decisions append audit events —
+  `run.created`, `run.completed` (with `status` `"succeeded"` or `"failed"`), `run.cancelled`,
+  `approval.approved` and `approval.rejected` — with actor convention
+  (`key:<id> (<name>)` for API clients and CLI mutations through the API, `system` for
+  scheduler) inside a
+  serialized transaction. Task transitions, retries and other progress are separate
+  `RunEvent` rows and are not part of the audit chain. Each audit event stores `prevHash` and
   `hash = SHA-256(prevHash + "\n" + stableStringify(entry))`, starting from `GENESIS_HASH`
   (64 zeros). `verifyAudit`/`aeo audit --verify` checks linkage and recomputed hashes and
   reports the failing event id as `brokenAt`.
-- Logs pass through redaction (`redactString`/`redactObject`) and CLI never prints tokens.
+- Logs pass through redaction (`redactString`/`redactObject`). The CLI never prints existing
+  tokens; `aeo keys create` intentionally prints the newly created key once so the operator can
+  store it.
 
 ## Consequences
 

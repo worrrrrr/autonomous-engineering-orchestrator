@@ -21,6 +21,9 @@
 
   let { client }: Props = $props();
 
+  /** Server-side maximum page size for GET /api/runs. */
+  const SAMPLE_LIMIT = 500;
+
   let runs = $state<Run[] | null>(null);
   let pending = $state<Approval[]>([]);
   let error = $state<string | null>(null);
@@ -35,8 +38,8 @@
     if (!silent) refreshing = true;
     try {
       const [runList, approvals] = await Promise.all([
-        client.listRuns({ limit: 100 }),
-        client.listApprovals({ status: 'pending' }),
+        client.listRuns({ limit: SAMPLE_LIMIT }),
+        client.listApprovals({ status: 'pending', limit: 1000 }),
       ]);
       runs = runList;
       pending = approvals;
@@ -77,7 +80,9 @@
     const cancelled = list.filter((r) => r.status === 'cancelled').length;
     const finished = succeeded + failed + cancelled;
     const rate = finished > 0 ? Math.round((succeeded / finished) * 100) : null;
-    return { total, running, waiting, active, succeeded, failed, cancelled, finished, rate };
+    const sample = list.length;
+    const truncated = sample >= SAMPLE_LIMIT;
+    return { total, running, waiting, active, succeeded, failed, cancelled, finished, rate, sample, truncated };
   });
 
   const recentRuns = $derived(sortedRuns.slice(0, 8));
@@ -137,6 +142,16 @@
       </div>
     </div>
   {:else}
+    <p class="stats-scope">
+      <span class="stats-scope-icon"><Icon name="info" size={14} /></span>
+      {#if stats.sample === 0}
+        No runs loaded yet — stats will appear after the first run.
+      {:else}
+        Based on the latest {stats.sample} {stats.sample === 1 ? 'run' : 'runs'}{#if stats.truncated}
+          (500-run maximum per request — older runs are not included)
+        {/if}.
+      {/if}
+    </p>
     <div class="stats-grid">
       <div class="card stat-card">
         <div class="stat-top">
@@ -227,7 +242,9 @@
       <div class="card-head">
         <div>
           <h2 id="recent-title" class="card-title">Recent runs</h2>
-          <p class="card-sub">Newest first · {stats.total} {stats.total === 1 ? 'run' : 'runs'} total</p>
+          <p class="card-sub">
+            Newest first · showing {recentRuns.length} of {stats.total} loaded {stats.total === 1 ? 'run' : 'runs'}{#if stats.truncated} (latest 500){/if}
+          </p>
         </div>
         <a class="btn btn-ghost btn-sm" href="#/runs">View all runs <Icon name="arrow-right" size={14} /></a>
       </div>
@@ -290,6 +307,23 @@
 </div>
 
 <style>
+  .stats-scope {
+    display: flex;
+    align-items: flex-start;
+    gap: 7px;
+    margin: -4px 0 -6px;
+    font-size: var(--text-xs);
+    line-height: 1.5;
+    color: var(--text-muted);
+  }
+
+  .stats-scope-icon {
+    flex: none;
+    display: inline-flex;
+    margin-top: 1px;
+    color: var(--accent);
+  }
+
   .stats-grid {
     display: grid;
     grid-template-columns: repeat(auto-fit, minmax(210px, 1fr));

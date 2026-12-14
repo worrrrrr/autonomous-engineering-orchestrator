@@ -96,10 +96,12 @@ try {
     throw "Release archive did not contain src\cli.ts (expected at $cliPath)."
   }
 
-  # 4. Create the aeo.cmd shim with an absolute path to the installed CLI.
+  # 4. Create the aeo.cmd shim using a path relative to the shim itself. The file
+  #    stays pure ASCII: %~dp0.. resolves bin\.. to the .aeo root, so non-ASCII
+  #    install paths (and '%' in paths) are never baked into the batch file.
   New-Item -ItemType Directory -Path $binDir -Force | Out-Null
   $shimPath = Join-Path $binDir 'aeo.cmd'
-  $shim = "@echo off`r`nnode `"$cliPath`" %*`r`n"
+  $shim = "@echo off`r`nnode `"%~dp0..\app\src\cli.ts`" %*`r`n"
   [System.IO.File]::WriteAllText($shimPath, $shim, [System.Text.Encoding]::ASCII)
   Write-Step "installed shim $shimPath"
 
