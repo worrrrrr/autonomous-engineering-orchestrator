@@ -1,0 +1,894 @@
+openapi: 3.1.0
+info:
+  title: AEO — Autonomous Engineering Orchestrator API
+  version: 0.1.0
+  description: |
+    REST + SSE API for AEO (Autonomous Engineering Orchestrator).
+    Domain shapes follow `src/shared/types.ts` and `docs/contracts.md`.
+    All `/api/*` routes require an API key (`Authorization: Bearer <key>`), except SSE which
+    may also pass `?token=<key>`. Roles: viewer (GET/HEAD except audit), operator (viewer +
+    create run, cancel, approve/reject), admin (everything including audit).
+    Errors use `{ "error": { "code", "message", "details"? } }`.
+servers:
+  - url: http://127.0.0.1:8787
+    description: Local default
+security:
+  - bearerAuth: []
+tags:
+  - name: Health
+  - name: Runs
+  - name: Approvals
+  - name: Audit
+  - name: Auth
+paths:
+  /healthz:
+    get:
+      tags: [Health]
+      summary: Liveness probe (public)
+      security: []
+      responses:
+        '200':
+          description: Service is alive
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [status]
+                properties:
+                  status:
+                    type: string
+                    const: ok
+  /readyz:
+    get:
+      tags: [Health]
+      summary: Readiness probe (public)
+      security: []
+      responses:
+        '200':
+          description: Database check passed
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [status]
+                properties:
+                  status:
+                    type: string
+                    const: ready
+        '503':
+          description: Database check failed
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorBody'
+  /metrics:
+    get:
+      tags: [Health]
+      summary: Prometheus metrics (any valid key)
+      responses:
+        '200':
+          description: Prometheus text exposition format
+          content:
+            text/plain:
+              schema:
+                type: string
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+  /api/me:
+    get:
+      tags: [Auth]
+      summary: Current API key identity
+      responses:
+        '200':
+          description: Authenticated key metadata
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [id, name, role]
+                properties:
+                  id:
+                    type: string
+                  name:
+                    type: string
+                  role:
+                    $ref: '#/components/schemas/Role'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+  /api/runs:
+    get:
+      tags: [Runs]
+      summary: List runs (newest first)
+      parameters:
+        - name: status
+          in: query
+          schema:
+            $ref: '#/components/schemas/RunStatus'
+        - name: limit
+          in: query
+          schema:
+            type: integer
+            minimum: 1
+            maximum: 500
+            default: 50
+        - name: offset
+          in: query
+          schema:
+            type: integer
+            minimum: 0
+            default: 0
+      responses:
+        '200':
+          description: Runs
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [runs]
+                properties:
+                  runs:
+                    type: array
+                    items:
+                      $ref: '#/components/schemas/Run'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+    post:
+      tags: [Runs]
+      summary: Create a run from a pipeline (operator+)
+      parameters:
+        - name: Idempotency-Key
+          in: header
+          required: false
+          description: 'Replaying the same key returns the original run with `replayed: true` (HTTP 200).'
+          schema:
+            type: string
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [pipeline]
+              additionalProperties: false
+              properties:
+                pipeline:
+                  $ref: '#/components/schemas/PipelineDefinition'
+      responses:
+        '201':
+          description: Run created
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [run, replayed]
+                properties:
+                  run:
+                    $ref: '#/components/schemas/Run'
+                  replayed:
+                    type: boolean
+                    const: false
+        '200':
+          description: Idempotent replay returned the existing run
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [run, replayed]
+                properties:
+                  run:
+                    $ref: '#/components/schemas/Run'
+                  replayed:
+                    type: boolean
+                    const: true
+        '400':
+          $ref: '#/components/responses/BadRequest'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '403':
+          $ref: '#/components/responses/Forbidden'
+        '413':
+          $ref: '#/components/responses/PayloadTooLarge'
+        '429':
+          $ref: '#/components/responses/RateLimited'
+  /api/runs/{id}:
+    get:
+      tags: [Runs]
+      summary: Get run detail
+      parameters:
+        - $ref: '#/components/parameters/RunId'
+      responses:
+        '200':
+          description: Run with tasks, approvals and attempts
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [run, tasks, approvals, attempts]
+                properties:
+                  run:
+                    $ref: '#/components/schemas/Run'
+                  tasks:
+                    type: array
+                    items:
+                      $ref: '#/components/schemas/Task'
+                  approvals:
+                    type: array
+                    items:
+                      $ref: '#/components/schemas/Approval'
+                  attempts:
+                    type: array
+                    items:
+                      $ref: '#/components/schemas/Attempt'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '404':
+          $ref: '#/components/responses/NotFound'
+  /api/runs/{id}/cancel:
+    post:
+      tags: [Runs]
+      summary: Cancel a non-terminal run (operator+)
+      parameters:
+        - $ref: '#/components/parameters/RunId'
+      responses:
+        '200':
+          description: Cancelled run
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [run]
+                properties:
+                  run:
+                    $ref: '#/components/schemas/Run'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '403':
+          $ref: '#/components/responses/Forbidden'
+        '404':
+          $ref: '#/components/responses/NotFound'
+        '409':
+          $ref: '#/components/responses/Conflict'
+  /api/runs/{id}/events:
+    get:
+      tags: [Runs]
+      summary: List run events with seq greater than `after`
+      parameters:
+        - $ref: '#/components/parameters/RunId'
+        - name: after
+          in: query
+          schema:
+            type: integer
+            minimum: 0
+            default: 0
+        - name: limit
+          in: query
+          schema:
+            type: integer
+            minimum: 1
+            maximum: 2000
+            default: 500
+      responses:
+        '200':
+          description: Events in ascending seq order
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [events]
+                properties:
+                  events:
+                    type: array
+                    items:
+                      $ref: '#/components/schemas/RunEvent'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '404':
+          $ref: '#/components/responses/NotFound'
+  /api/runs/{id}/stream:
+    get:
+      tags: [Runs]
+      summary: Server-Sent Events stream for a run
+      description: |
+        Authenticate with `Authorization: Bearer` or `?token=<key>` (EventSource-friendly).
+        Replays events with `seq > after`, then streams live events as
+        `event: <type>\ndata: <json>\n\n`, sends `: ping` heartbeats every 15 seconds and
+        closes on terminal runs after flushing a final event.
+      security:
+        - bearerAuth: []
+        - tokenQuery: []
+      parameters:
+        - $ref: '#/components/parameters/RunId'
+        - name: after
+          in: query
+          schema:
+            type: integer
+            minimum: 0
+            default: 0
+        - name: token
+          in: query
+          required: false
+          description: API key alternative to the Authorization header.
+          schema:
+            type: string
+      responses:
+        '200':
+          description: Event stream
+          content:
+            text/event-stream:
+              schema:
+                type: string
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '404':
+          $ref: '#/components/responses/NotFound'
+  /api/runs/{id}/tasks/{taskId}/attempts:
+    get:
+      tags: [Runs]
+      summary: List attempts for a task
+      parameters:
+        - $ref: '#/components/parameters/RunId'
+        - name: taskId
+          in: path
+          required: true
+          description: Task id (not task key).
+          schema:
+            type: string
+      responses:
+        '200':
+          description: Attempts in chronological order
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [attempts]
+                properties:
+                  attempts:
+                    type: array
+                    items:
+                      $ref: '#/components/schemas/Attempt'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '404':
+          $ref: '#/components/responses/NotFound'
+  /api/approvals:
+    get:
+      tags: [Approvals]
+      summary: List approvals (newest first)
+      parameters:
+        - name: status
+          in: query
+          schema:
+            $ref: '#/components/schemas/ApprovalStatus'
+        - name: runId
+          in: query
+          schema:
+            type: string
+      responses:
+        '200':
+          description: Approvals
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [approvals]
+                properties:
+                  approvals:
+                    type: array
+                    items:
+                      $ref: '#/components/schemas/Approval'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+  /api/approvals/{id}/approve:
+    post:
+      tags: [Approvals]
+      summary: Approve a pending approval (operator+)
+      parameters:
+        - $ref: '#/components/parameters/ApprovalId'
+      requestBody:
+        required: false
+        content:
+          application/json:
+            schema:
+              type: object
+              properties:
+                note:
+                  type: string
+      responses:
+        '200':
+          description: Approval decided and run updated
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ApprovalDecision'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '403':
+          $ref: '#/components/responses/Forbidden'
+        '404':
+          $ref: '#/components/responses/NotFound'
+        '409':
+          $ref: '#/components/responses/Conflict'
+  /api/approvals/{id}/reject:
+    post:
+      tags: [Approvals]
+      summary: Reject a pending approval (operator+)
+      parameters:
+        - $ref: '#/components/parameters/ApprovalId'
+      requestBody:
+        required: false
+        content:
+          application/json:
+            schema:
+              type: object
+              properties:
+                note:
+                  type: string
+      responses:
+        '200':
+          description: Approval rejected, task and run failed
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ApprovalDecision'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '403':
+          $ref: '#/components/responses/Forbidden'
+        '404':
+          $ref: '#/components/responses/NotFound'
+        '409':
+          $ref: '#/components/responses/Conflict'
+  /api/audit:
+    get:
+      tags: [Audit]
+      summary: List audit events (admin only, newest first)
+      parameters:
+        - name: limit
+          in: query
+          schema:
+            type: integer
+            minimum: 1
+        - name: offset
+          in: query
+          schema:
+            type: integer
+            minimum: 0
+            default: 0
+      responses:
+        '200':
+          description: Audit events and total count
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [events, total]
+                properties:
+                  events:
+                    type: array
+                    items:
+                      $ref: '#/components/schemas/AuditEvent'
+                  total:
+                    type: integer
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '403':
+          $ref: '#/components/responses/Forbidden'
+  /api/audit/verify:
+    get:
+      tags: [Audit]
+      summary: Verify the audit hash chain (admin only)
+      responses:
+        '200':
+          description: Verification result
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/AuditVerification'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '403':
+          $ref: '#/components/responses/Forbidden'
+components:
+  securitySchemes:
+    bearerAuth:
+      type: http
+      scheme: bearer
+      description: API key (`aeo_admin_...`, operator or viewer key).
+    tokenQuery:
+      type: apiKey
+      in: query
+      name: token
+      description: API key as a query parameter (SSE/EventSource only).
+  parameters:
+    RunId:
+      name: id
+      in: path
+      required: true
+      schema:
+        type: string
+    ApprovalId:
+      name: id
+      in: path
+      required: true
+      schema:
+        type: string
+  responses:
+    BadRequest:
+      description: Validation error (`VALIDATION_ERROR`)
+      content:
+        application/json:
+          schema:
+            $ref: '#/components/schemas/ErrorBody'
+    Unauthorized:
+      description: Missing or invalid API key
+      content:
+        application/json:
+          schema:
+            $ref: '#/components/schemas/ErrorBody'
+    Forbidden:
+      description: Key role is not allowed to perform this action
+      content:
+        application/json:
+          schema:
+            $ref: '#/components/schemas/ErrorBody'
+    NotFound:
+      description: Resource not found (`NOT_FOUND`)
+      content:
+        application/json:
+          schema:
+            $ref: '#/components/schemas/ErrorBody'
+    Conflict:
+      description: Invalid state transition, e.g. run already terminal or approval already decided (`CONFLICT`)
+      content:
+        application/json:
+          schema:
+            $ref: '#/components/schemas/ErrorBody'
+    PayloadTooLarge:
+      description: JSON body exceeds 1 MiB
+      content:
+        application/json:
+          schema:
+            $ref: '#/components/schemas/ErrorBody'
+    RateLimited:
+      description: Rate limit exceeded (see `Retry-After` header)
+      headers:
+        Retry-After:
+          schema:
+            type: integer
+      content:
+        application/json:
+          schema:
+            $ref: '#/components/schemas/ErrorBody'
+  schemas:
+    Role:
+      type: string
+      enum: [admin, operator, viewer]
+    RunStatus:
+      type: string
+      enum: [running, waiting_approval, succeeded, failed, cancelled]
+    TaskStatus:
+      type: string
+      enum: [pending, running, waiting_approval, succeeded, failed, cancelled]
+    ApprovalStatus:
+      type: string
+      enum: [pending, approved, rejected, cancelled]
+    AttemptStatus:
+      type: string
+      enum: [running, succeeded, failed, timed_out, cancelled, lease_expired]
+    ErrorBody:
+      type: object
+      required: [error]
+      properties:
+        error:
+          type: object
+          required: [code, message]
+          properties:
+            code:
+              type: string
+            message:
+              type: string
+            details: {}
+    CommandSpec:
+      type: object
+      required: [command]
+      properties:
+        command:
+          type: string
+          description: Executable name or path; spawned without a shell.
+        args:
+          type: array
+          items:
+            type: string
+          default: []
+        cwd:
+          type: string
+          default: '.'
+          description: Working directory relative to the workspace root; cannot escape it.
+        env:
+          type: object
+          additionalProperties:
+            type: string
+          default: {}
+    TaskDefinition:
+      type: object
+      required: [key, command]
+      properties:
+        key:
+          type: string
+          pattern: '^[A-Za-z0-9][A-Za-z0-9_-]{0,63}$'
+        name:
+          type: string
+        description:
+          type: string
+        command:
+          $ref: '#/components/schemas/CommandSpec'
+        dependsOn:
+          type: array
+          items:
+            type: string
+          default: []
+        maxAttempts:
+          type: integer
+          minimum: 1
+          maximum: 10
+          default: 1
+        backoffMs:
+          type: integer
+          minimum: 0
+          default: 250
+        timeoutMs:
+          type: integer
+          minimum: 1
+          default: 60000
+        approvalRequired:
+          type: boolean
+          default: false
+        idempotencyKey:
+          type: string
+        metadata:
+          type: object
+          additionalProperties: true
+    PipelineDefinition:
+      type: object
+      required: [name, tasks]
+      properties:
+        name:
+          type: string
+        version:
+          type: string
+        description:
+          type: string
+        concurrency:
+          type: integer
+          minimum: 1
+          maximum: 32
+          default: 2
+        budget:
+          type: object
+          properties:
+            maxDurationMs:
+              type: integer
+            maxTaskAttempts:
+              type: integer
+            maxCostUsd:
+              type: number
+        tasks:
+          type: array
+          minItems: 1
+          items:
+            $ref: '#/components/schemas/TaskDefinition'
+        metadata:
+          type: object
+          additionalProperties: true
+    Run:
+      type: object
+      additionalProperties: true
+      required: [id, name, status, concurrency, createdAt]
+      properties:
+        id:
+          type: string
+        name:
+          type: string
+        description:
+          type: [string, 'null']
+        status:
+          $ref: '#/components/schemas/RunStatus'
+        concurrency:
+          type: integer
+        budget:
+          type: object
+          additionalProperties: true
+        metadata:
+          type: object
+          additionalProperties: true
+        error:
+          type: [string, 'null']
+        idempotencyKey:
+          type: [string, 'null']
+        createdAt:
+          type: string
+          format: date-time
+        startedAt:
+          type: [string, 'null']
+          format: date-time
+        finishedAt:
+          type: [string, 'null']
+          format: date-time
+        taskCounts:
+          type: object
+          additionalProperties: true
+    Task:
+      type: object
+      additionalProperties: true
+      required: [id, runId, key, status]
+      properties:
+        id:
+          type: string
+        runId:
+          type: string
+        key:
+          type: string
+        name:
+          type: string
+        status:
+          $ref: '#/components/schemas/TaskStatus'
+        attempt:
+          type: integer
+        maxAttempts:
+          type: integer
+        dependsOn:
+          type: array
+          items:
+            type: string
+        approvalRequired:
+          type: boolean
+        nextRunAt:
+          type: [string, 'null']
+        workerId:
+          type: [string, 'null']
+        leaseExpiresAt:
+          type: [string, 'null']
+        exitCode:
+          type: [integer, 'null']
+        error:
+          type: [string, 'null']
+        startedAt:
+          type: [string, 'null']
+        finishedAt:
+          type: [string, 'null']
+        approvedAt:
+          type: [string, 'null']
+    Attempt:
+      type: object
+      additionalProperties: true
+      required: [id, runId, taskId, attemptNo, status]
+      properties:
+        id:
+          type: string
+        runId:
+          type: string
+        taskId:
+          type: string
+        taskKey:
+          type: string
+        attemptNo:
+          type: integer
+        status:
+          $ref: '#/components/schemas/AttemptStatus'
+        exitCode:
+          type: [integer, 'null']
+        stdout:
+          type: string
+        stderr:
+          type: string
+        error:
+          type: [string, 'null']
+        costUsd:
+          type: [number, 'null']
+        tokens:
+          type: [integer, 'null']
+        startedAt:
+          type: string
+          format: date-time
+        finishedAt:
+          type: [string, 'null']
+          format: date-time
+        durationMs:
+          type: [integer, 'null']
+    Approval:
+      type: object
+      additionalProperties: true
+      required: [id, runId, taskId, taskKey, reason, status, requestedAt]
+      properties:
+        id:
+          type: string
+        runId:
+          type: string
+        taskId:
+          type: string
+        taskKey:
+          type: string
+        reason:
+          type: string
+        status:
+          $ref: '#/components/schemas/ApprovalStatus'
+        requestedAt:
+          type: string
+          format: date-time
+        decidedAt:
+          type: [string, 'null']
+          format: date-time
+        decidedBy:
+          type: [string, 'null']
+        note:
+          type: [string, 'null']
+    ApprovalDecision:
+      type: object
+      required: [approval, run]
+      properties:
+        approval:
+          $ref: '#/components/schemas/Approval'
+        run:
+          $ref: '#/components/schemas/Run'
+    RunEvent:
+      type: object
+      additionalProperties: true
+      required: [seq, runId, type, payload, ts]
+      properties:
+        seq:
+          type: integer
+        runId:
+          type: string
+        type:
+          type: string
+          examples:
+            - run.created
+            - task.started
+            - approval.requested
+            - run.completed
+        payload:
+          type: object
+          additionalProperties: true
+        ts:
+          type: string
+          format: date-time
+    AuditEvent:
+      type: object
+      additionalProperties: true
+      required: [id, ts, actor, action, entityType, entityId, detail, prevHash, hash]
+      properties:
+        id:
+          type: integer
+        ts:
+          type: string
+          format: date-time
+        actor:
+          type: string
+        action:
+          type: string
+        entityType:
+          type: string
+        entityId:
+          type: string
+        detail:
+          type: object
+          additionalProperties: true
+        prevHash:
+          type: string
+          pattern: '^[0-9a-f]{64}$'
+        hash:
+          type: string
+          pattern: '^[0-9a-f]{64}$'
+    AuditVerification:
+      type: object
+      required: [valid, count]
+      properties:
+        valid:
+          type: boolean
+        count:
+          type: integer
+        brokenAt:
+          type: integer
+          description: Id of the first failing audit event when invalid.
+        reason:
+          type: string

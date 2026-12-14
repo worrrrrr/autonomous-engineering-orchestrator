@@ -1,0 +1,92 @@
+{
+  "name": "autonomous-engineering-demo",
+  "version": "1.0",
+  "description": "End-to-end demo pipeline: plan, implement, test and document a small module, then require human approval before review.",
+  "concurrency": 2,
+  "budget": {
+    "maxDurationMs": 120000,
+    "maxTaskAttempts": 20
+  },
+  "metadata": {
+    "notes": "Deterministic demo pipeline for AEO. Commands run through the ShellAdapter allowlist (node) with no shell. Artifacts are written under ./workspace/aeo-demo relative to the workspace root. The review task is approval-gated: inspect the artifacts, approve with `aeo approve <approval-id>`, and the scheduler finishes the run.",
+    "owner": "aeo-demo",
+    "tags": ["demo", "engineering", "approval-gate"]
+  },
+  "tasks": [
+    {
+      "key": "plan",
+      "name": "Plan the work",
+      "description": "Analyze requirements and write workspace/aeo-demo/PLAN.md.",
+      "command": {
+        "command": "node",
+        "args": ["examples/demo-agent.mjs", "plan"],
+        "cwd": ".",
+        "env": {}
+      },
+      "maxAttempts": 1,
+      "backoffMs": 250,
+      "timeoutMs": 30000
+    },
+    {
+      "key": "implement",
+      "name": "Implement module",
+      "description": "Create the todo-list module under workspace/aeo-demo/app/todo.mjs.",
+      "command": {
+        "command": "node",
+        "args": ["examples/demo-agent.mjs", "implement"],
+        "cwd": ".",
+        "env": {}
+      },
+      "dependsOn": ["plan"],
+      "maxAttempts": 2,
+      "backoffMs": 250,
+      "timeoutMs": 30000
+    },
+    {
+      "key": "test",
+      "name": "Run tests",
+      "description": "Run built-in assertions against the module and write test-report.md.",
+      "command": {
+        "command": "node",
+        "args": ["examples/demo-agent.mjs", "test"],
+        "cwd": ".",
+        "env": {}
+      },
+      "dependsOn": ["implement"],
+      "maxAttempts": 1,
+      "backoffMs": 250,
+      "timeoutMs": 30000
+    },
+    {
+      "key": "docs",
+      "name": "Write documentation",
+      "description": "Document the module public API in workspace/aeo-demo/DOCS.md.",
+      "command": {
+        "command": "node",
+        "args": ["examples/demo-agent.mjs", "docs"],
+        "cwd": ".",
+        "env": {}
+      },
+      "dependsOn": ["implement"],
+      "maxAttempts": 1,
+      "backoffMs": 250,
+      "timeoutMs": 30000
+    },
+    {
+      "key": "review",
+      "name": "Review deliverables",
+      "description": "Verify artifacts, re-run checks and write REVIEW.md. Requires operator approval first.",
+      "command": {
+        "command": "node",
+        "args": ["examples/demo-agent.mjs", "review"],
+        "cwd": ".",
+        "env": {}
+      },
+      "dependsOn": ["test", "docs"],
+      "approvalRequired": true,
+      "maxAttempts": 1,
+      "backoffMs": 250,
+      "timeoutMs": 30000
+    }
+  ]
+}
