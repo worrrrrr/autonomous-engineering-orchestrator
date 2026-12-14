@@ -62,4 +62,17 @@ push ขึ้น GitHub public repo `worrrrrr/autonomous-engineering-orchestrat
 - ตรวจด้วยตา: GitHub Pages demo mode แสดง dashboard และ approve แล้ว state เปลี่ยน; README quickstart ทำตามได้
 
 ## ผล
-(รอเติมเมื่อจบ)
+
+ทำจริง:
+- Phase 0–4 ครบ: Node 26 native TypeScript + `node:sqlite` service, CLI `aeo`, Svelte 5 + Vite 8 dashboard (live + demo mode), examples, CI/Pages, installer/release script, docs/ADRs/OpenAPI/threat model/runbook ผ่าน Orca workers 4 ตัว (core, API+CLI, web, docs/CI/packaging) ใน workspace เดียวกัน
+- Orca reviewer รอบ 1 พบ BLOCKER 1 (graceful stop→restart ทำให้ attempt_no ชน UNIQUE แล้ว run ค้าง), MAJOR 3 (Windows npm/npx `.cmd` spawn ไม่ได้, `/api/audit` total ถูก cap 1000, Minimal hello template เรียก step ที่ไม่มี), MINOR 9, NIT 3 — workers ทั้ง 4 แก้ครบ (attemptNo = MAX+1, platform-aware allowlist + reject `.cmd`/`.bat`, maxTaskAttempts บังคับทันที, bulk cancel approvals >500, audit total = countAudit + `beforeId`, HEAD บน API GET, rate limit ก่อน auth, templates ตรง examples JSON, validator mirror, demo approval หลัง deps, audit cursor, Runs/Overview pagination, docs/OpenAPI, installer shim relative, Windows CI matrix)
+- Reviewer รอบ 2 ยืนยันว่า BLOCKER + MAJOR 2 ตัวแรกหายแล้ว แต่เหลือ MAJOR 1 (`src/server/config.ts` ยัง hardcode allowlist เดิมบน Windows) + MINOR 4/NIT 2 — coordinator แก้ครบ (config import `DEFAULT_ALLOWED_BINARIES` จาก executor + test, approvals default 100 + CLI `limit=1000`, Runs loadMore/refresh race guard, docs/contracts/OpenAPI/README/ADR actor + limit clamping, static/health exemption, Actions versions v7/v6/v5)
+- หลักฐาน: `npm run check` exit 0 — tsc + svelte-check 0 errors, 92 tests (91 pass, 1 POSIX-only skip บน Windows), Vite build สำเร็จ; E2E `examples/engineering-pipeline.json`: plan→implement→test+docs→waiting_approval→approve→review→succeeded, audit chain valid (3 events), HEAD `/api/runs` 200, `/metrics` 200 (attempts_total 5), dashboard 200 + CSP; zip standalone (`node src/cli.ts version` → `aeo 0.1.0`) ไม่มี node_modules
+- Publish: public repo https://github.com/worrrrrr/autonomous-engineering-orchestrator (commit สุดท้ายบน main), GitHub Pages https://worrrrrr.github.io/autonomous-engineering-orchestrator/ (HTTP 200, JS/CSS assets 200), CI ubuntu-latest + windows-latest ผ่าน, Release `v0.1.0` แนบ `aeo-orchestrator-v0.1.0.zip`, ทดสอบ `scripts/install.ps1` ติดตั้งจาก release จริงแล้วรัน `aeo version` ผ่าน
+
+เบี่ยงจากแผน:
+- ไม่มี LLM provider จริง (ตาม "สิ่งที่จะไม่ทำ") — `ShellAdapter` + demo agent เป็น reference adapter
+- GitHub Pages เป็น static demo mode (ข้อมูลจำลองใน browser) ไม่มี backend; ตัวจริงรันในเครื่อง/เซิร์ฟเวอร์ผู้ใช้
+- Actions ถูกอัปเดตเป็นเวอร์ชันล่าสุด (checkout@v7, setup-node@v7, upload-artifact@v7, configure-pages@v6, upload-pages-artifact@v5, deploy-pages@v5) หลังรอบแรกผ่านเพื่อลบ Node 20 deprecation warnings — ยืนยันด้วย workflow รอบ commit สุดท้าย
+
+ค้าง: ไม่มี blocker; งานต่อยอดที่เป็นไปได้: real LLM WorkerAdapter, multi-node queue, Docker/K8s manifests, public hosted backend
