@@ -1,0 +1,19 @@
+{
+  "name": "aeo-web",
+  "version": "0.1.0",
+  "private": true,
+  "type": "module",
+  "scripts": {
+    "dev": "vite",
+    "build": "vite build",
+    "preview": "vite preview",
+    "check": "svelte-check --tsconfig ./tsconfig.json --threshold error"
+  },
+  "devDependencies": {
+    "@sveltejs/vite-plugin-svelte": "^7.3.3",
+    "svelte": "^5.61.0",
+    "svelte-check": "^4.8.0",
+    "typescript": "^6.0.3",
+    "vite": "^8.4.3"
+  }
+}

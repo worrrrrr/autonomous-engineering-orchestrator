@@ -1,0 +1,14 @@
+node_modules/
+web/node_modules/
+web/dist/
+dist-release/
+data/
+workspace/
+.env
+.env.*
+!.env.example
+*.log
+.DS_Store
+Thumbs.db
+coverage/
+.svelte-kit/

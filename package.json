@@ -1,0 +1,33 @@
+{
+  "name": "aeo-orchestrator",
+  "version": "0.1.0",
+  "description": "AEO — Autonomous Engineering Orchestrator: durable DAG scheduler, approval gates, audit trail, REST API, CLI and web dashboard.",
+  "license": "MIT",
+  "type": "module",
+  "private": true,
+  "engines": {
+    "node": ">=26.0.0"
+  },
+  "bin": {
+    "aeo": "./src/cli.ts"
+  },
+  "workspaces": [
+    "web"
+  ],
+  "scripts": {
+    "start": "node src/cli.ts serve",
+    "serve": "node src/cli.ts serve",
+    "cli": "node src/cli.ts",
+    "typecheck": "tsc -p tsconfig.json --noEmit && npm run web:check",
+    "test": "node --test tests",
+    "web:check": "npm --workspace aeo-web run check",
+    "web:build": "npm --workspace aeo-web run build",
+    "web:dev": "npm --workspace aeo-web run dev",
+    "check": "npm run typecheck && npm test && npm run web:build",
+    "package": "node scripts/package-release.mjs"
+  },
+  "devDependencies": {
+    "@types/node": "^26.6.12",
+    "typescript": "^6.0.3"
+  }
+}
